@@ -1399,6 +1399,85 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             self.assertNotIn("💀", bro_line)
             self.assertNotIn("😱", bro_line)
 
+    def test_situational_zoom_choreographer_and_workflow_parity(self):
+        """Verify zoom_choreographer cross-layout splitting, timeline-segmented FFmpeg zoom filter, calm SFX gating, and 3-workflow parity."""
+        import scripts.zoom_choreographer as zc
+
+        # 1) Cross-layout transition splitting adapts target & clamps FULLSCREEN_REACTION_PUNCH factor in [1.15, 1.22]
+        layout_segs = [
+            {"start": 0.0, "end": 10.0, "mode": "SPLIT_PIP", "cam_box": [10, 500, 320, 180], "face_cx": 0.2},
+            {"start": 10.0, "end": 22.0, "mode": "FULLSCREEN_CAM", "cam_box": None, "face_cx": 0.48},
+        ]
+        ev_cross = {"start": 8.8, "end": 11.4, "type": "FACE_PUNCH", "target": "CAM", "factor": 1.28, "focus_x": 0.52, "focus_y": 0.4, "reason": "climax_scream_face", "score": 6.5}
+        split_evs = zc._split_event_across_layouts(ev_cross, layout_segs, 22.0)
+        self.assertEqual(len(split_evs), 2)
+        self.assertEqual(split_evs[0]["type"], "FACE_PUNCH")
+        self.assertAlmostEqual(split_evs[0]["end"], 10.0, places=2)
+        self.assertEqual(split_evs[1]["type"], "FULLSCREEN_REACTION_PUNCH")
+        self.assertEqual(split_evs[1]["target"], "FULL")
+        self.assertLessEqual(split_evs[1]["factor"], 1.22)
+        self.assertGreaterEqual(split_evs[1]["factor"], 1.15)
+
+        # 2) Node.js runtime test: timeline-segmented zoom FFmpeg filter + highpass mastering + calm vs confirmed SFX gating
+        import subprocess, tempfile
+        with open(os.path.join(ROOT, "workflows", "gta6_vision_shorts_workflow.json"), "r", encoding="utf-8") as f:
+            wf = json.load(f)
+        csb_js = next(n for n in wf["nodes"] if n["name"] == "Create Subtitle Binary")["parameters"]["jsCode"]
+        with tempfile.TemporaryDirectory() as td:
+            z_p = os.path.join(td, "zoom_events.json")
+            lt_p = os.path.join(td, "layout_timeline.json")
+            sc_p = os.path.join(td, "screams.json")
+            with open(lt_p, "w", encoding="utf-8") as f:
+                json.dump({"clip_duration": 22.0, "width": 1920, "height": 1080, "segments": [{"start": 0.0, "end": 22.0, "mode": "SPLIT_PIP", "cam_box": [20, 600, 480, 270], "face_cx": 0.16, "caption_y": 420}]}, f)
+            with open(z_p, "w", encoding="utf-8") as f:
+                json.dump({"events": [
+                    {"start": 0.0, "end": 1.5, "type": "HOOK_PUSH", "target": "CAM", "factor": 1.08, "focus_x": 0.5, "focus_y": 0.42, "reason": "opening_hook", "score": 9.9},
+                    {"start": 6.0, "end": 8.0, "type": "FACE_PUNCH", "target": "CAM", "factor": 1.25, "focus_x": 0.52, "focus_y": 0.36, "reason": "vocal_face_spike", "score": 3.2},
+                    {"start": 13.0, "end": 15.0, "type": "GAMEPLAY_PUNCH", "target": "GAME", "factor": 1.22, "focus_x": 0.55, "focus_y": 0.48, "reason": "gameplay_motion_flow_spike", "score": 3.5},
+                ]}, f)
+            with open(sc_p, "w", encoding="utf-8") as f:
+                json.dump([], f)
+
+            w_doc = {"words": [{"word": f"word{k}", "start": 0.3 + k * 1.1, "end": 0.7 + k * 1.1} for k in range(18)]}
+            # Calm clip must NOT force meme SFX even with overloaded memes list
+            calm_clip = {
+                "clip_number": 1, "duration": 22.0, "total_duration": 22.0,
+                "segments": [{"start": 0, "end": 22}], "title": "Calm Vice Cruise",
+                "hook_caption": "Cruising down Vice Beach", "archetype": "Calm Exploration",
+                "memes": [{"file": "vine-boom", "timestamp": 5.0, "volume": 0.9}],
+            }
+            js_wrap = (
+                "process.env.SKIP_ZOOM_CHOREOGRAPHER = '1';\n"
+                "const origReq = require;\n"
+                "const fsR = origReq('fs');\n"
+                "const mapP = {'/files/temp/layout_timeline.json': " + json.dumps(lt_p) + ", '/files/temp/zoom_events.json': " + json.dumps(z_p) + ", '/files/temp/screams.json': " + json.dumps(sc_p) + "};\n"
+                "require = (m) => m === 'fs' ? { existsSync: (p) => p in mapP || p === '/files/temp/subs.ass', readFileSync: (p, e) => p in mapP ? fsR.readFileSync(mapP[p], e) : '[]', readdirSync: () => [], writeFileSync: () => {}, mkdirSync: () => {}, unlinkSync: () => {} } : (m === 'child_process' ? { execSync: () => '22.0' } : origReq(m));\n"
+                "const _it = { json: " + json.dumps(w_doc) + " };\n"
+                "const _clip = { json: " + json.dumps(calm_clip) + " };\n"
+                "const _memes = { json: { stdout: 'vine-boom-sound-effect_KT89XIq.mp3\\n---DIMENSIONS---\\n1920x1080' } };\n"
+                "const $input = { item: _it, first: () => _it, all: () => [_it] };\n"
+                "const $ = (n) => ({ first: () => n === '7d. Get Subtitles (SRT)' ? _it : (n === 'Get Meme List' ? _memes : { json: {} }), item: n === '7d. Get Subtitles (SRT)' ? _it : (n === 'Get Meme List' ? _memes : _clip), all: () => [n === '7d. Get Subtitles (SRT)' ? _it : _clip], last: () => n === '7d. Get Subtitles (SRT)' ? _it : (n === 'Get Meme List' ? _memes : { json: {} }) });\n"
+                "console.log(JSON.stringify((function(){\n" + csb_js + "\n})()));\n"
+            )
+            hp = os.path.join(td, "zoom_probe.js")
+            with open(hp, "w", encoding="utf-8") as hf:
+                hf.write(js_wrap)
+            r = subprocess.run(["node", hp], capture_output=True, text=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            cmd = json.loads(r.stdout)[0]["json"]["command"]
+            self.assertIn("[0:v]split=6[sv0][sv1][sv2][sv3][sv4][sv5]", cmd)
+            self.assertIn("concat=n=6:v=1:a=0[base]", cmd)
+            self.assertIn("highpass=f=85,acompressor=threshold=-20dB", cmd)
+            self.assertIn("alimiter=limit=-1.5dB", cmd)
+            self.assertNotIn("/files/memes/", cmd)
+
+        # 3) All 3 workflows synced with dynamic_jumpcut_engine + zoom_choreographer + buildRenderSegments
+        for rel in ("workflows/gta6_vision_shorts_workflow.json", "workflows/workflow.json", "workflows/workflow_bypassed.ts"):
+            txt = open(os.path.join(ROOT, rel), "r", encoding="utf-8").read()
+            self.assertIn("zoom_choreographer.py", txt, f"{rel} missing zoom_choreographer.py")
+            self.assertIn("buildRenderSegments", txt, f"{rel} missing buildRenderSegments")
+            self.assertIn("dynamic_jumpcut_engine.py", txt, f"{rel} missing dynamic_jumpcut_engine.py")
+
 
 if __name__ == "__main__":
     unittest.main()

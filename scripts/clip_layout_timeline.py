@@ -161,6 +161,32 @@ def _estimate_pip_box_from_face(face_norm: list, orig_w: int, orig_h: int, small
     by = int(max(0, min(orig_h - 40, round(by_norm * orig_h))))
     bw = int(max(40, min(orig_w - bx, round(box_w_norm * orig_w))))
     bh = int(max(40, min(orig_h - by, round(box_h_norm * orig_h))))
+
+    # Snap left/right borders inward if a strong PiP overlay edge lies just inside the estimate
+    if small_bgr is not None:
+        try:
+            sh_s, sw_s = small_bgr.shape[:2]
+            s_bx = max(0, int(round(bx / orig_w * sw_s)))
+            s_by = max(0, int(round(by / orig_h * sh_s)))
+            s_bw = max(8, min(sw_s - s_bx, int(round(bw / orig_w * sw_s))))
+            s_bh = max(8, min(sh_s - s_by, int(round(bh / orig_h * sh_s))))
+            roi = small_bgr[s_by:s_by + s_bh, max(0, s_bx - 8):min(sw_s, s_bx + s_bw + 8)]
+            if roi.shape[1] >= 12 and roi.shape[0] >= 8:
+                gx = np.mean(np.abs(np.diff(roi.astype(np.float32), axis=1)), axis=(0, 2))
+                med_g = float(np.median(gx)) + 1.0
+                base_off = max(0, s_bx - 8)
+                # Check right border within [s_bx + 0.72*s_bw .. min(len, s_bx + s_bw + 6)]
+                r_lo = max(4, int((s_bx + s_bw * 0.72) - base_off))
+                r_hi = min(len(gx), int((s_bx + s_bw + 6) - base_off))
+                if r_hi > r_lo:
+                    rel_r = int(np.argmax(gx[r_lo:r_hi])) + r_lo
+                    if gx[rel_r] >= max(16.0, med_g * 2.4):
+                        new_right = int(round((base_off + rel_r) / sw_s * orig_w)) - 2
+                        if new_right - bx >= int(orig_w * 0.14):
+                            bw = min(bw, new_right - bx)
+        except Exception:
+            pass
+
     # Enforce even dims for FFmpeg
     bw -= bw % 2
     bh -= bh % 2
@@ -240,6 +266,24 @@ def smooth_and_merge_samples(samples: list, clip_duration: float, sample_dt: flo
                 changed = True
                 break
             i = j
+
+    # 1b. Smooth < 1.5s (<3 samples) SPLIT_PIP cam_box teleport flickers (e.g. brief false face in gameplay)
+    i = 0
+    while i < n:
+        if modes[i] != "SPLIT_PIP":
+            i += 1
+            continue
+        j = i
+        while j < n and modes[j] == "SPLIT_PIP" and _bbox_iou(samples[i].get("cam_box"), samples[j].get("cam_box")) >= 0.70:
+            j += 1
+        if (j - i) < 3 and i > 0 and j < n and modes[i - 1] == "SPLIT_PIP" and modes[j] == "SPLIT_PIP":
+            if _bbox_iou(samples[i - 1].get("cam_box"), samples[j].get("cam_box")) >= 0.70:
+                ref_box = list(samples[i - 1]["cam_box"])
+                ref_fcx = samples[i - 1].get("face_cx", 0.5)
+                for k in range(i, j):
+                    samples[k]["cam_box"] = list(ref_box)
+                    samples[k]["face_cx"] = ref_fcx
+        i = max(i + 1, j)
 
     # 2. Merge contiguous samples with same mode and IoU >= 0.70 (for SPLIT_PIP)
     segments = []

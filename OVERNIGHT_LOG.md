@@ -184,6 +184,57 @@
   - `zero_emoji_tofu`: **`true`**
   - **`exit_criteria_passed`: `true`**
 
+---
+
+# Situational Dynamic Zoom & Audio Polish Loop (`/files/zoom_choreographer.py`)
+
+## Zoom Iteration 1 — Initial Choreographer + Timeline-Segmented FFmpeg Render
+- **Changes Applied:**
+  - Created `scripts/zoom_choreographer.py`: `2 fps` (`320x180`, `-an -sn`) FFmpeg pipe with dual cam/game frame-diff + `120x68` Farneback optical flow + deferred YuNet face centering on selected punch windows (`<= 6` frames, dropping analysis from `7.87s` -> `2.20s` on `720p60`). Added `< 1.5s` `SPLIT_PIP` `cam_box` teleport hysteresis to `scripts/clip_layout_timeline.py`.
+  - Wired `zoom_choreographer.py`, `buildRenderSegments`, per-panel zoom `buildSegmentFilter`, `highpass=f=85` single-stage `acompressor`/`alimiter` mastering, and `<= 2` SFX cap (`0.25..0.30` volume) into `workflows/gta6_vision_shorts_workflow.json` (`Create Subtitle Binary`).
+  - Built `tests/eval_zoom_and_visuals.py` and rendered real `35s 1080p60` + `26.77s` split-PiP clips inside `ai_clipper-n8n-1`.
+- **Metrics & Visual Findings (`task-3499`):**
+  - `35s 1080p60` `render_time_sec`: **`17.26s`** (`<= 26.0s`), `av_sync_diff_ms`: `15.01ms`, `max_volume_db`: `-5.7 dB`, `width=720, height=1280`, `zero_black_bars: true`.
+  - `live_pip_eval` (`26.77s`): `render_time_sec: 11.76s`, `event_count: 5`, `min_cooldown_gap_s: 3.5`, `FACE_PUNCH` MAE `(top=42.20, bot=2.37)`, `GAMEPLAY_PUNCH` MAE `(top=1.78, bot=40.28)`.
+  - **Visual Inspection Issues Found:** Unzoomed `before_face_punch.png` showed a ~19px green background sliver on the right edge of the PiP webcam box (`cam_box` estimate overshot border `x=293`); all `FACE_PUNCH` scores pegged at `1.30x`; fractional `0.05s` trim endpoints did not snap to integer 30fps frames.
+
+---
+
+## Zoom Iteration 2 — `0.1s` Frame-Snapped Boundaries, Intensity Calibration & Calm SFX Audit
+- **Changes Applied:**
+  - `scripts/zoom_choreographer.py`: Passed `-threads 0` input decode, snapped zoom timestamps to `0.1s` (exact integer frames at both 30fps and 60fps), and calibrated zoom curves smoothly (`FACE_PUNCH` `1.18–1.30`, `GAMEPLAY_PUNCH` `1.16–1.28`, `FULLSCREEN_REACTION_PUNCH` `1.15–1.22`).
+  - `tests/eval_zoom_and_visuals.py`: Added Test C verifying calm SFX suppression (`0` forced SFX), loud SFX volume clamp `[0.25, 0.30]`, and `FULLSCREEN_CAM` layout transition.
+- **Metrics (`task-3533`):**
+  - `35s 1080p60` `render_time_sec`: `17.26s` -> **`16.80s`**, `zoom_analysis_time_sec`: `4.57s` -> **`3.72s`**.
+  - **Failure Caught by Test C:** `calm_sfx_count` = **`2`** (FAILED target `0`) because `HOOK_PUSH`'s synthetic score `9.9` matched `Number(z.score) >= 4.0` inside `hasConfirmedReaction`!
+
+---
+
+## Zoom Iteration 3 — Calm SFX Guard Fix & Webcam Overlay Border Edge-Snapping
+- **Changes Applied:**
+  - `workflows/gta6_vision_shorts_workflow.json` (`Create Subtitle Binary`): Excluded `HOOK_PUSH` from `hasConfirmedReaction` (`z.type !== 'HOOK_PUSH' && (z.reason === 'climax_scream_face' || Number(z.score) >= 4.5)`) so calm clips never trigger forced SFX.
+  - `scripts/clip_layout_timeline.py`: Added vertical gradient edge snapping inside `_estimate_pip_box_from_face` to trim background bleed on PiP webcams cleanly.
+  - `tests/eval_zoom_and_visuals.py`: Rendered `fullscreen_reaction_175.png` for visual verification of `FULLSCREEN_CAM` + `y=175` `ViralCaption`.
+- **Metrics & Visual Inspection (`task-3550`):**
+  - `calm_sfx_count`: `2` -> **`0`** (`loud_sfx_count: 2`, `loud_sfx_vols: [0.3, 0.3]`).
+  - `FACE_PUNCH` `bottom_game_diff_mae`: `2.301` -> **`0.513`** (`top_cam_diff_mae: 44.002`).
+  - `GAMEPLAY_PUNCH` `top_cam_diff_mae`: `1.788` -> **`0.765`** (`bottom_game_diff_mae: 33.001`).
+  - Visual check confirmed right-edge green sliver on unzoomed `SPLIT_PIP` webcam completely eliminated and `ViralCaption` crisp on `y=420` (`SPLIT_PIP`) & `y=175` (`FULLSCREEN_CAM`).
+
+---
+
+## Zoom Iteration 4 — Snappy Window Duration Tuning, Headroom Clamp `[0.26..0.58]`, & Real Multi-Layout E2E (ALL EXIT CRITERIA PASSED)
+- **Changes Applied:**
+  - `scripts/zoom_choreographer.py`: Tuned punch durations `(1.6s, 2.0s)` for `< 28s` clips (increasing density to 5 events while respecting `>= 3.5s` cooldown) and clamped YuNet vertical `focus_y` to `[0.26, 0.58]` to protect headroom on tight crops.
+  - `tests/eval_zoom_and_visuals.py`: Stabilized against live cron overwrites by reading `test_concat_1.mp4` (`35s` & `26s` `1080p60`) and `raw_concatenated_clip.mp4` (real `FULLSCREEN_GAME -> FULLSCREEN_CAM -> FULLSCREEN_GAME` `1080p60`), extracting `during_face_35s.png` & `during_game_35s.png`.
+  - Synced `workflows/workflow.json` and `workflows/workflow_bypassed.ts` with `workflows/gta6_vision_shorts_workflow.json` (`7b. Extract Clip Audio` + `Create Subtitle Binary`).
+- **Final Verified Metrics (`task-3585`, visually inspected across 5 extracted PNG frames):**
+  - `speed_35s_1080p60`: **`render_time_sec = 12.66s`** (`<= 26.0s` target), `zoom_analysis_time_sec = 3.48s`, `720x1280`, `av_sync_diff_ms = 15.01ms` (`<= 40ms`), `max_volume_db = -5.7 dB`, `zero_black_bars = true`, `has_viral_caption_pos = true`, `has_viral_subs_pos = true`.
+  - `live_pip_eval` (`26s 1080p60`): `render_time_sec = 9.60s`, **`event_count = 5`**, **`min_cooldown_gap_s = 3.5s`**, `av_sync_diff_ms = 6.01ms`, `max_volume_db = -8.3 dB`, `FACE_PUNCH` MAE `(top=51.068, bottom=0.030)`, `GAMEPLAY_PUNCH` MAE `(top=1.398, bottom=35.137)`.
+  - `sfx_and_transition_gates`: `calm_sfx_count = 0`, `loud_sfx_count = 2` (`vols: [0.3, 0.3]`), `has_fullscreen_reaction_punch = true`, `has_mixed_layout_captions_420_and_175 = true`.
+  - **`exit_criteria_passed`: `true`**
+
+
 
 
 

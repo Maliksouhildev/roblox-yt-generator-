@@ -1381,7 +1381,7 @@ return [{ pairedItem: { item: 0 }, json: { command: ffmpegCmd, clip_title: clipT
     })
     _7bExtractClipAudio = {
         command:
-            'ffmpeg -loglevel error -y -i "/files/temp/concatenated_clip.mp4" -vn -acodec libmp3lame -q:a 5 "/files/temp/temp_audio.mp3" && ffmpeg -loglevel error -y -i "/files/temp/concatenated_clip.mp4" -vn -ar 16000 -ac 1 -f wav "/files/temp/temp_audio.wav" && python3 -c "import wave,struct,math,json; w=wave.open(\'/files/temp/temp_audio.wav\',\'rb\'); sr=w.getframerate(); step=int(sr*0.02); n=w.getnframes(); raw=w.readframes(n); samples=struct.unpack(\'<\'+str(len(raw)//2)+\'h\', raw); rms=[round(20*math.log10(max(1e-5, math.sqrt(sum(s*s for s in samples[i:i+step])/max(1,len(samples[i:i+step])))/32768.0)),2) for i in range(0,len(samples),step)]; s_rms=sorted(rms); p25=s_rms[len(s_rms)//4] if s_rms else -55.0; thresh=round(max(-38.0, min(-18.0, p25+8.0)),2); open(\'/files/temp/speech_rms.json\',\'w\').write(json.dumps({\'frame_ms\':20,\'threshold_db\':thresh,\'rms_db\':rms}))" && python3 /files/scream_detector.py "/files/temp/temp_audio.mp3" "/files/temp/screams.json" && python3 /files/clip_layout_timeline.py "/files/temp/concatenated_clip.mp4" "/files/temp/layout_timeline.json"',
+            'python3 /files/dynamic_jumpcut_engine.py "/files/temp/concatenated_clip.mp4" && ffmpeg -loglevel error -y -i "/files/temp/concatenated_clip.mp4" -vn -acodec libmp3lame -q:a 5 "/files/temp/temp_audio.mp3" && ffmpeg -loglevel error -y -i "/files/temp/concatenated_clip.mp4" -vn -ar 16000 -ac 1 -f wav "/files/temp/temp_audio.wav" && python3 -c "import subprocess,struct,math,json; pcm=subprocess.check_output([\'ffmpeg\',\'-hide_banner\',\'-loglevel\',\'error\',\'-i\',\'/files/temp/temp_audio.wav\',\'-vn\',\'-af\',\'highpass=f=300,lowpass=f=3400\',\'-ac\',\'1\',\'-ar\',\'16000\',\'-f\',\'s16le\',\'pipe:1\']); step=320; samples=struct.unpack(\'<\'+str(len(pcm)//2)+\'h\', pcm); rms=[round(20*math.log10(max(1e-5, math.sqrt(sum(s*s for s in samples[i:i+step])/max(1,len(samples[i:i+step])))/32768.0)),2) for i in range(0,len(samples),step)]; s_rms=sorted(rms) if rms else [-55.0]; p25=s_rms[len(s_rms)//4]; thresh=round(max(-40.0, min(-26.0, p25+6.5)),2); open(\'/files/temp/speech_rms.json\',\'w\').write(json.dumps({\'frame_ms\':20,\'threshold_db\':thresh,\'p25_db\':round(p25,2),\'rms_db\':rms}))" && python3 /files/scream_detector.py "/files/temp/temp_audio.mp3" "/files/temp/screams.json" && python3 /files/clip_layout_timeline.py "/files/temp/concatenated_clip.mp4" "/files/temp/layout_timeline.json"',
     };
 
     @node({
@@ -1469,9 +1469,9 @@ const FONT_SIZE = 48;
 const MAIN_COLOR = "&HFFFFFF&";
 
 // High-Impact Categorical Dictionaries for Dynamic Word Highlighting
-const DANGER_WORDS = new Set(["DEAD", "DIE", "DIED", "KILL", "KILLED", "RUN", "ESCAPE", "MONSTER", "GHOST", "BACKROOMS", "JUMPSCARE", "DANGER", "CAUGHT", "TRAPPED", "ARRESTED", "BUSTED", "BLUNDER", "FALL", "LOST", "FAIL", "FAILED", "SHOT", "EXPLODE", "NO", "NOO", "NOOO", "HELP", "STOP"]);
-const WIN_WORDS = new Set(["WIN", "WON", "INSANE", "CRAZY", "GOD", "SECRET", "RARE", "MONEY", "RICH", "UNLOCKED", "MAX", "UPGRADE", "BEST", "HUGE", "PRO", "CLUTCH", "LEGENDARY", "MILLION", "JACKPOT"]);
-const SHOCK_WORDS = new Set(["WHAT", "WHY", "HOW", "BRO", "OMG", "WAIT", "ACTUALLY", "SERIOUSLY", "NEVER", "LITERAL", "LITERALLY", "BUNGER", "LAUNCH", "HACKER", "SCAM", "EXPOSED", "IMPOSSIBLE", "HUH"]);
+const DANGER_WORDS = new Set(["DEAD", "DIE", "DIED", "KILL", "KILLED", "RUN", "ESCAPE", "MONSTER", "GHOST", "BACKROOMS", "JUMPSCARE", "DANGER", "CAUGHT", "TRAPPED", "ARRESTED", "BUSTED", "BLUNDER", "FALL", "LOST", "FAIL", "FAILED", "SHOT", "EXPLODE", "NO", "NOO", "NOOO", "HELP", "STOP", "WASTED", "BUSTED", "SWAT", "HEIST", "EXPLODED", "POLICE", "GATOR", "ALLIGATOR"]);
+const WIN_WORDS = new Set(["WIN", "WON", "INSANE", "CRAZY", "GOD", "SECRET", "RARE", "MONEY", "RICH", "UNLOCKED", "MAX", "UPGRADE", "BEST", "HUGE", "PRO", "CLUTCH", "LEGENDARY", "MILLION", "JACKPOT", "LEONIDA", "LUCIA", "JASON", "ROCKSTAR"]);
+const SHOCK_WORDS = new Set(["WHAT", "WHY", "HOW", "BRO", "OMG", "WAIT", "ACTUALLY", "SERIOUSLY", "NEVER", "LITERAL", "LITERALLY", "BUNGER", "LAUNCH", "HACKER", "SCAM", "EXPOSED", "IMPOSSIBLE", "HUH", "STARS", "NPC", "VICE", "AYO", "WTH"]);
 
 function formatTimeASS(seconds) {
   const sTotal = Math.max(0, parseFloat(seconds) || 0);
@@ -1529,10 +1529,11 @@ function sanitizeCaption(str, defaultFallback) {
   if (/[\\$({]|<[^>]+>|item\\.json|loop\\s*clips|\\{\\{|\\}\\}|\\b(undefined|null|error|no words|no audio found|no transcript)\\b/i.test(clean)) {
     return safeFallback;
   }
-  clean = clean.replace(/[{}\\x27\\x22\`$()<>]/g, '').replace(/_/g, ' ').replace(/[\\u{1F300}-\\u{1FAFF}\\u{2600}-\\u{27BF}\\uFE0F]/gu, '').replace(CRINGE_BUZZWORDS_RE, '').replace(/\\s+/g, ' ').trim();
+  clean = clean.replace(/[\\{\\}\\x22\`$()<>]/g, '').replace(/_/g, ' ').replace(CRINGE_BUZZWORDS_RE, '').replace(/\\s+/g, ' ').trim();
   if (clean.length < 3 || BANNED_CAPTION_RE.test(clean) || /LOOP CLIPS|ITEM JSON|NO WORDS|NO AUDIO/i.test(clean)) {
     return safeFallback;
   }
+  clean = clean.replace(/[\\u{1F300}-\\u{1FAFF}\\u{2600}-\\u{27BF}\\uFE0F]/gu, '');
   clean = clean.replace(/\\b(COKE|COCAINE|HEROIN|METH(?:AMPHETAMINE)?|FENTANYL|SUICIDE|KILL\\s+YOURSELF)\\b/gi, '').replace(/\\s+/g, ' ').trim();
   if (clean.length < 3) return safeFallback;
   return toHookSentenceCase(clean).join(' ').substring(0, 42);
@@ -1542,8 +1543,8 @@ const subInput = getLoopNodeJson('7d. Get Subtitles (SRT)', $input.first().json 
 let wordData = subInput.words || (subInput.x_groq && subInput.x_groq.words) || [];
 
 const camConfig = $('Parse Cam Config').last().json || {};
-const camW = camConfig.cam_w || 400, camH = camConfig.cam_h || 250, camX = camConfig.cam_x || 0, camY = camConfig.cam_y || 0;
-const hasCam = !!(camConfig && camConfig.ai_found);
+let camW = Number(camConfig.cam_w) || 400, camH = Number(camConfig.cam_h) || 250, camX = Number(camConfig.cam_x) || 0, camY = Number(camConfig.cam_y) || 0;
+let hasCam = !!(camConfig && camConfig.ai_found);
 const avatarRowDetected = !!(camConfig && camConfig.avatar_row_detected);
 
 const getMemeOutput = getLoopNodeJson('Get Meme List', {}).stdout || "";
@@ -1570,6 +1571,48 @@ function getBestMatch(aiFile) {
 
 // ── Caption & Context Parsing (Per-Iteration via .item / .last) ──────────
 const clipData = getLoopNodeJson('Loop Clips', $input.first().json || {});
+let layoutTimeline = null;
+try {
+  const ltRaw = require('fs').readFileSync('/files/temp/layout_timeline.json', 'utf8');
+  const ltParsed = JSON.parse(ltRaw);
+  if (ltParsed && Array.isArray(ltParsed.segments) && ltParsed.segments.length > 0) {
+    layoutTimeline = ltParsed;
+  }
+} catch (eLt) {}
+let zoomEvents = [];
+try {
+  const fs = require('fs');
+  const zCtxPath = '/files/temp/zoom_context.json';
+  fs.writeFileSync(zCtxPath, JSON.stringify({
+    words: wordData,
+    climax_quote: String((clipData && clipData.climax_quote) || ''),
+    reaction_triggers: (clipData && Array.isArray(clipData.reaction_triggers)) ? clipData.reaction_triggers : [],
+    title: String((clipData && clipData.title) || '')
+  }));
+  if (process.env.SKIP_ZOOM_CHOREOGRAPHER !== '1' && fs.existsSync('/files/zoom_choreographer.py') && fs.existsSync('/files/temp/concatenated_clip.mp4')) {
+    try {
+      require('child_process').execSync(
+        'python3 /files/zoom_choreographer.py "/files/temp/concatenated_clip.mp4" "/files/temp/zoom_events.json" --context "' + zCtxPath + '"',
+        { timeout: 12000, stdio: 'pipe' }
+      );
+    } catch (eZcRun) {}
+  }
+  if (fs.existsSync('/files/temp/zoom_events.json')) {
+    const zParsed = JSON.parse(fs.readFileSync('/files/temp/zoom_events.json', 'utf8'));
+    if (zParsed && Array.isArray(zParsed.events)) {
+      zoomEvents = zParsed.events.filter(e => e && Number(e.end) > Number(e.start) + 0.15 && Number(e.factor) > 1.01);
+    }
+  }
+} catch (eZ) {}
+if (clipData && clipData.cam_box && Number(clipData.cam_box.w) > 0 && Number(clipData.cam_box.h) > 0) {
+  if (!hasCam || !(Number(camConfig.cam_w) > 0)) {
+    camW = Number(clipData.cam_box.w);
+    camH = Number(clipData.cam_box.h);
+    camX = Number(clipData.cam_box.x) || 0;
+    camY = Number(clipData.cam_box.y) || 0;
+  }
+}
+hasCam = Boolean((camConfig && camConfig.ai_found) || (clipData && clipData.has_webcam) || (clipData && clipData.cam_box && Number(clipData.cam_box.w) > 0));
 
 const clipStart = parseFloat(clipData.start_time) || 0;
 const clipEnd = parseFloat(clipData.end_time) || (clipStart + 36);
@@ -1583,6 +1626,7 @@ try {
 } catch(e) {}
 let clipDur = probedDur || segSumDur || Math.max(1, (clipEnd - clipStart));
 clipDur = Math.max(1, Math.round(clipDur * 10) / 10);
+if (clipDur < 14.0) { return [{ pairedItem: { item: 0 }, json: { _skip_clip: true, skip_reason: 'ABORT_CLIP_TOO_SHORT: Clip duration (' + clipDur + 's) is under the 14.0s minimum floor', clip_title: clipData.title || '' } }]; }
 
 const fallbackTitleHook = sanitizeCaption(clipData.title, "GAMING MOMENT");
 let rawCaption = sanitizeCaption(clipData.hook_caption || clipData.title, fallbackTitleHook);
@@ -1591,7 +1635,8 @@ let screams = [], memes = [], climaxQuote = "", reactionTriggers = [];
 // Deterministic Anti-Hallucination Check on story_hook (rejects foreign game names / unrelated nouns)
 function verifyHookAntiHallucination(candidateHook, clipSpeech, directorHook) {
   const cleanCand = sanitizeCaption(candidateHook, directorHook);
-  const FOREIGN_GAME_RE = /\\b(RUST|TOWER OF HELL|FORTNITE|MINECRAFT|VALORANT|APEX|AMONG US|CSGO|GTA|BEDWARS|BROOKHAVEN|BLOXBURG)\\b/i;
+  const FOREIGN_GAME_RE = /\\b(ROBLOX|TOWER OF HELL|FORTNITE|MINECRAFT|VALORANT|APEX|AMONG US|CSGO|RUST|BEDWARS|BROOKHAVEN|BLOXBURG)\\b/i;
+  const BRAND_SAFE_RE = /\\b(COKE|COCAINE|HEROIN|METH(?:AMPHETAMINE)?|FENTANYL|SUICIDE|KILL\\s+YOURSELF)\\b/i;
   let summaryText = "";
   try {
     const fs0 = require('fs');
@@ -1610,6 +1655,9 @@ function verifyHookAntiHallucination(candidateHook, clipSpeech, directorHook) {
   const allowedCorpus = (summaryText + " " + String(clipSpeech || "") + " " + String(clipData.title || "") + " " + String(directorHook || "")).toLowerCase();
   const fgMatch = cleanCand.match(FOREIGN_GAME_RE);
   if (fgMatch && !allowedCorpus.includes(fgMatch[0].toLowerCase())) {
+    return directorHook;
+  }
+  if (BRAND_SAFE_RE.test(cleanCand)) {
     return directorHook;
   }
   const HOOK_COMMON = new Set(["WHAT","WHEN","WHY","HOW","THIS","THAT","WAIT","ONLY","EVER","BEST","WORST","REAL","FAKE","ACTUALLY","LITERALLY","STOP","NEVER","MOMENT","GAMING","INSANE","CRAZY","CHAOS","CAUGHT","BUSTED","TRAPPED","SCAM","CLUTCH","ROAST","FAIL","RAGE","SHOCK","BETRAYAL","MYSTERY","KARMA"]);
@@ -1634,27 +1682,16 @@ try {
   }
 } catch(e) {}
 
+// Direct Vision Director metadata pass-through (Context Merge Agent eliminated)
 try {
-  let raw = getLoopNodeJson('Context Merge Agent', {}).output || "";
-  if (!raw) {
-    raw = getLoopNodeJson('Context Merge Fallback', {}).output || "";
+  const clipSpeechText = (wordData.length > 0 ? wordData.map(w => w.word || '').join(' ') : '') + ' ' + String(clipData.assembled_spoken_script || '');
+  if (clipData.hook_caption) rawCaption = verifyHookAntiHallucination(clipData.hook_caption, clipSpeechText, rawCaption);
+  if (clipData.climax_quote) climaxQuote = String(clipData.climax_quote);
+  if (Array.isArray(clipData.reaction_triggers)) {
+    reactionTriggers = reactionTriggers.concat(clipData.reaction_triggers);
   }
-  if (!raw) {
-    raw = getLoopNodeJson('Context Merge Mistral Fallback', {}).output || "";
-  }
-  if (raw) {
-    const b3 = String.fromCharCode(96).repeat(3);
-    raw = raw.split(b3 + 'json').join('').split(b3).join('').trim();
-    const parsed = JSON.parse(raw);
-    const clipSpeechText = (wordData.length > 0 ? wordData.map(w => w.word || '').join(' ') : '') + ' ' + String(clipData.assembled_spoken_script || '');
-    if (parsed.story_hook) rawCaption = verifyHookAntiHallucination(parsed.story_hook, clipSpeechText, rawCaption);
-    if (parsed.climax_quote) climaxQuote = parsed.climax_quote;
-    if (parsed.screams) screams = screams.concat(parsed.screams);
-    if (parsed.screams_or_full_cam) screams = screams.concat(parsed.screams_or_full_cam);
-    if (parsed.reaction_triggers && Array.isArray(parsed.reaction_triggers)) {
-      reactionTriggers = reactionTriggers.concat(parsed.reaction_triggers);
-    }
-    if (parsed.memes && Array.isArray(parsed.memes)) memes = parsed.memes;
+  if (Array.isArray(clipData.memes) && clipData.memes.length > 0) {
+    memes = clipData.memes;
   }
 } catch(e) {}
 
@@ -1699,13 +1736,14 @@ if (climaxStart <= 0 || climaxStart >= clipDur) {
   }
 }
 
-// Respect explicit empty memes array (never force vine-boom)
+// Respect LLM SFX selection: never force vine-boom when memes is intentionally []
 if (!Array.isArray(memes)) {
   memes = [];
 }
 
 // ── Floating Mixed-Case Hook Formatter (<=40 chars, 1-line <=28c @42px, 2-line >28c @34px, yellow keyword accent) ────
 const HOOK_DANGLING_TAIL_RE = /\\s+\\b(TO|THE|A|AN|OF|IN|ON|AT|FOR|WITH|AND|OR|BUT|IF|IS|ARE|THIS|THAT|MY|YOUR|I|DESPISE|HATE|LOVE|WANT|NEED|FOUND|SAW|GOT|MADE|DID|ACTUALLY|REALLY)$/i;
+
 const HOOK_SKIP_HIGHLIGHT = new Set([
   'THE','IS','ARE','WAS','WERE','BE','BEEN','BEING','AM','A','AN','IN','ON','AT','TO','OF','FOR','WITH',
   'BY','FROM','THIS','THAT','THESE','THOSE','IT','ITS','HE','SHE','WE','THEY','YOU','I','MY','YOUR','OUR',
@@ -1713,10 +1751,12 @@ const HOOK_SKIP_HIGHLIGHT = new Set([
   'WHEN','WHAT','WHY','HOW','HERE','THERE'
 ]);
 
+
+
 function formatHookBannerCaption(str) {
   let clean = String(str || '')
     .replace(/[\\u{1F300}-\\u{1FAFF}\\u{2600}-\\u{27BF}\\uFE0F]/gu, '')
-    .replace(/[{}\\x27\\x22\`]/g, '')
+    .replace(/[\\{\\}\\x22\`]/g, '')
     .replace(/\\s+/g, ' ')
     .trim();
   if (!clean) return { text: '', plainText: '', isTwoLine: false, fontSize: 42 };
@@ -1733,6 +1773,7 @@ function formatHookBannerCaption(str) {
   const isTwoLine = plainJoined.length > 28 && casedTokens.length > 1;
   const fontSize = isTwoLine ? 34 : 42;
 
+  // Score candidate tokens for bright yellow (&H00E5FF&) inline accent highlighting (pick top 1-2)
   const scored = casedTokens.map((tok, idx) => {
     const bare = tok.replace(/[^A-Za-z0-9']/g, '').toUpperCase();
     if (!bare || HOOK_SKIP_HIGHLIGHT.has(bare) || /^\\d+$/.test(bare)) return { idx, score: -1 };
@@ -1772,7 +1813,7 @@ function formatHookBannerCaption(str) {
 const hookBanner = formatHookBannerCaption(rawCaption);
 const useAssHookCaption = Boolean(hookBanner.text);
 
-// ── Remotion Animated Hook (Mutually Exclusive w/ ASS ViralCaption) ──────
+// ── Remotion Animated Hook (Mutually Exclusive w/ ASS ViralCaption to prevent double-hook collision) ──
 let remotionOverlayFile = "";
 if (!useAssHookCaption) {
   try {
@@ -1803,7 +1844,8 @@ const overlayInput = remotionOverlayFile ? ('-loop 1 -t 3.5 -i "' + remotionOver
 const memeInputOffset = remotionOverlayFile ? 2 : 1;
 
 // ── Meme Audio Mixing & Loudness Mastering ───────────────────────────────
-const masterAudioFx = "acompressor=threshold=-20dB:ratio=5:attack=4:release=45,alimiter=limit=-1.5dB:attack=4:release=45,equalizer=f=3500:t=q:w=1.2:g=-3.5";
+const preAudioFx = "highpass=f=85,acompressor=threshold=-20dB:ratio=4:attack=4:release=50,equalizer=f=3500:t=q:w=1.2:g=-3.5";
+const masterAudioFx = "highpass=f=85,acompressor=threshold=-20dB:ratio=4:attack=4:release=50,alimiter=limit=-1.5dB:attack=4:release=45,equalizer=f=3500:t=q:w=1.2:g=-3.5";
 
 const segListForMemes = Array.isArray(clipData.segments) ? clipData.segments : [];
 const firstSegStM = segListForMemes.length ? (Number(segListForMemes[0].start) || clipStart) : clipStart;
@@ -1816,11 +1858,17 @@ const mapVodToRelMeme = (vs) => {
   }
   return null;
 };
-let audioInputs = [], audioFilters = "", activeMemes = 0;
-if (memes && memes.length > 0) {
+const hasConfirmedReaction = (screams && screams.length > 0) ||
+  (Array.isArray(reactionTriggers) && reactionTriggers.length > 0) ||
+  (Array.isArray(zoomEvents) && zoomEvents.some(z => z.type !== 'HOOK_PUSH' && (z.reason === 'climax_scream_face' || Number(z.score) >= 4.5))) ||
+  /SHOCK|BLUNDER|COMEDY|FAIL|BUSTED|WASTED|CHAOS|LAUGH|ROAST|HUBRIS/i.test(
+    String(clipData.archetype || '') + ' ' + String(clipData.viral_category || '') + ' ' + String(clipData.why_viral || '')
+  );
+let audioInputs = [], audioFilters = "", activeMemes = 0, usedMemeTimes = [];
+if (hasConfirmedReaction && memes && memes.length > 0) {
   memes.forEach(m => {
     const memeKey = (m && (m.file || m.sound || m.name)) || '';
-    if (activeMemes >= 6 || !memeKey) return;
+    if (activeMemes >= 2 || !memeKey) return;
     const realFile = getBestMatch(memeKey) || (realFiles.find(f => f.toLowerCase().includes('vine')) || null);
     if (realFile) {
       let time = parseFloat(m.timestamp);
@@ -1838,12 +1886,14 @@ if (memes && memes.length > 0) {
       } else if (isNaN(time) || time < 0 || time > clipDur) {
         time = Math.max(0.5, Math.min(clipDur - 1.5, climaxStart));
       }
-      if (!isNaN(time) && time >= 0) {
+      if (!isNaN(time) && time >= 0 && !usedMemeTimes.some(ut => Math.abs(ut - time) < 4.0)) {
         const delay = Math.floor(Math.min(Math.max(0, clipDur - 0.5), time) * 1000);
         audioInputs.push('-i "/files/memes/' + realFile + '"');
-        const memeVol = (typeof m.volume === 'number' ? m.volume : 0.30);
+        const rawVol = (typeof m.volume === 'number' ? m.volume : 0.27);
+        const memeVol = Math.max(0.25, Math.min(0.30, rawVol));
         const streamIdx = activeMemes + memeInputOffset;
-        audioFilters += '[' + streamIdx + ':a]volume=' + memeVol + ',adelay=' + delay + '|' + delay + '[meme' + (activeMemes+1) + '];';
+        audioFilters += '[' + streamIdx + ':a]volume=' + memeVol.toFixed(2) + ',adelay=' + delay + '|' + delay + '[meme' + (activeMemes+1) + '];';
+        usedMemeTimes.push(time);
         activeMemes++;
       }
     }
@@ -1854,7 +1904,7 @@ let audioMixFilter = "";
 if (activeMemes > 0) {
   let mixInputs = "[a_raw_norm]";
   for (let k = 1; k <= activeMemes; k++) mixInputs += '[meme' + k + ']';
-  audioMixFilter = '[0:a]' + masterAudioFx + '[a_raw_norm];' + audioFilters + mixInputs + 'amix=inputs=' + (activeMemes + 1) + ':duration=first:normalize=0,' + masterAudioFx + '[a_out]';
+  audioMixFilter = '[0:a]' + preAudioFx + '[a_raw_norm];' + audioFilters + mixInputs + 'amix=inputs=' + (activeMemes + 1) + ':duration=first:normalize=0,alimiter=limit=-1.5dB:attack=4:release=45[a_out]';
 } else {
   audioMixFilter = '[0:a]' + masterAudioFx + '[a_out]';
 }
@@ -1937,8 +1987,9 @@ let assContent = [
   'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
 ].join(NL) + NL;
 
-// ── Semantic Phrase Grouping Subtitles with High-Impact Word Highlighting & Emojis ───
+// ── Semantic Phrase Grouping Subtitles with Monotonic Sanitization, Anti-Freeze & Anti-Bleed ───
 if (wordData.length > 0) {
+  // Load 20ms RMS speech-onset map if available to prevent words appearing over silence
   let speechRms = null;
   try {
     const rmsRaw = require('fs').readFileSync('/files/temp/speech_rms.json', 'utf8');
@@ -1958,21 +2009,32 @@ if (wordData.length > 0) {
     let wEnd = parseFloat(rawW.end);
     if (isNaN(wEnd) || wEnd < wStart + 0.05) wEnd = wStart + 0.05;
 
-    const maxPlausibleDur = Math.min(0.68, Math.max(0.24, wordTxt.length * 0.08));
+    // Clamp Whisper leading-silence stretch forward toward wEnd FIRST so any opened post-clamp gap runs the RMS onset gate
+    const prevEnd = sanitizedWords.length > 0 ? sanitizedWords[sanitizedWords.length - 1].end : -1;
+    const preClampPhrase = sanitizedWords.length === 0 || (wStart - prevEnd) > 0.22;
+    const maxPlausibleDur = preClampPhrase
+      ? Math.min(0.46, Math.max(0.18, wordTxt.length * 0.055))
+      : Math.min(0.58, Math.max(0.22, wordTxt.length * 0.065));
     if ((wEnd - wStart) > maxPlausibleDur) {
       wStart = Number((wEnd - maxPlausibleDur).toFixed(3));
     }
+    const isPhraseStart = sanitizedWords.length === 0 || (wStart - prevEnd) > 0.22;
 
-    const prevEnd = sanitizedWords.length > 0 ? sanitizedWords[sanitizedWords.length - 1].end : -1;
-    const isPhraseStart = sanitizedWords.length === 0 || (wStart - prevEnd) > 0.25;
+    // Audio-energy onset gate on first word of clip or after >0.22s pause (look up to wEnd+0.12s so tail-onset words snap accurately, <= 0.40s forward shift)
     if (isPhraseStart && speechRms) {
       const frameSec = (Number(speechRms.frame_ms) || 20) / 1000;
       const startFrame = Math.max(0, Math.floor(wStart / frameSec));
-      const maxFrame = Math.min(speechRms.rms_db.length - 1, Math.floor(Math.max(wStart, wEnd - 0.08) / frameSec));
-      const threshDb = Number(speechRms.threshold_db) || -36.0;
+      const nextWordRawStart = (i + 1 < wordData.length) ? Math.max(wEnd, parseFloat(wordData[i + 1].start) || (wEnd + 0.25)) : (wEnd + 0.25);
+      const scanCeiling = Math.min(clipDur, wEnd + 0.24);
+      const maxFrame = Math.min(speechRms.rms_db.length - 1, Math.floor(Math.max(wStart, scanCeiling) / frameSec));
+      const threshDb = Math.max(-40.0, Math.min(-26.0, Number(speechRms.threshold_db) || -36.0));
+      const origWStart = wStart;
       for (let fIdx = startFrame; fIdx <= maxFrame; fIdx++) {
-        if (speechRms.rms_db[fIdx] >= threshDb) {
-          wStart = Number(Math.min(wEnd - 0.08, Math.max(wStart, fIdx * frameSec)).toFixed(3));
+        const nextDb = fIdx + 1 < speechRms.rms_db.length ? speechRms.rms_db[fIdx + 1] : speechRms.rms_db[fIdx];
+        if (speechRms.rms_db[fIdx] >= threshDb && (nextDb >= threshDb - 2.0 || fIdx === maxFrame)) {
+          const shifted = Number(Math.min(origWStart + 0.40, Math.max(wStart, fIdx * frameSec)).toFixed(3));
+          wStart = shifted;
+          if (wEnd < wStart + 0.06) wEnd = Number(Math.min(clipDur, Math.max(nextWordRawStart, wStart + 0.08)).toFixed(3));
           break;
         }
       }
@@ -2041,7 +2103,7 @@ if (wordData.length > 0) {
     }
   }
 
-  // Active progressive word-level highlighting (words appear ONLY when spoken)
+  // 2. Active word-level highlighting with zero group overlap, bounded active durations & scale-reset anti-bleed
   for (let gi = 0; gi < groups.length; gi++) {
     const group = groups[gi];
     const nextGroup = gi < groups.length - 1 ? groups[gi + 1] : null;
@@ -2051,21 +2113,8 @@ if (wordData.length > 0) {
       displayEnd = Math.min(displayEnd, Math.max(cStart + 0.08, nextGroup[0].start - 0.02));
     }
 
-    // Detect high-impact keyword & select contextual emoji
-    let groupEmoji = "";
-    for (const gw of group) {
-      const cleanUpper = String(gw.word || "").toUpperCase().replace(/[^A-Z]/g, '');
-      if (DANGER_WORDS.has(cleanUpper)) {
-        groupEmoji = cleanUpper === "MONSTER" || cleanUpper === "BACKROOMS" ? " 😱" : " 💀";
-        break;
-      } else if (WIN_WORDS.has(cleanUpper)) {
-        groupEmoji = " 🔥";
-        break;
-      } else if (SHOCK_WORDS.has(cleanUpper)) {
-        groupEmoji = cleanUpper === "WAIT" ? " ⏳" : " 😂";
-        break;
-      }
-    }
+    // Strip emojis from ViralSubs when container lacks a color emoji font (avoids libass tofu glyphs)
+    const groupEmoji = "";
 
     for (let j = 0; j < group.length; j++) {
       const wStart = Math.max(cStart, group[j].start);
@@ -2085,7 +2134,6 @@ if (wordData.length > 0) {
         const txt = rawW.toUpperCase();
 
         if (idx === j) {
-          // Dynamic high-impact color highlighting:
           let highlightColor = "&H00D7FF&"; // Ka-ching Gold
           let bounceTag = BS + "t(0,40," + BS + "fscx120" + BS + "fscy120)" + BS + "t(40,110," + BS + "fscx100" + BS + "fscy100)";
 
@@ -2110,11 +2158,48 @@ if (wordData.length > 0) {
   }
 }
 
-// ── Hook Banner Separator (y=380 seam center in split-screen; y=145 in fullscreen/vertical) ──
+// ── Adaptive Per-Segment Layout & Hook Banner (y=420 on SPLIT_PIP seam; y=175 on FULLSCREEN_CAM/GAME) ──
+let layoutSegments = (layoutTimeline && Array.isArray(layoutTimeline.segments) && layoutTimeline.segments.length > 0)
+  ? layoutTimeline.segments.map(s => ({
+      start: Math.max(0, Number(s.start) || 0),
+      end: Math.min(clipDur, Math.max(0.1, Number(s.end) || clipDur)),
+      mode: String(s.mode || 'SPLIT_PIP'),
+      cam_box: Array.isArray(s.cam_box) && s.cam_box.length === 4 ? s.cam_box : null,
+      face_cx: Number(s.face_cx) || 0.5,
+      caption_y: String(s.mode) === 'SPLIT_PIP' ? 420 : 175
+    })).filter(s => s.end > s.start + 0.05)
+  : [];
+
+if (layoutSegments.length === 0) {
+  const fallbackMode = isSplitCam ? 'SPLIT_PIP' : 'FULLSCREEN_GAME';
+  layoutSegments = [{
+    start: 0,
+    end: clipDur,
+    mode: fallbackMode,
+    cam_box: isSplitCam ? [camX, camY, camW, camH] : null,
+    face_cx: 0.5,
+    caption_y: isSplitCam ? 420 : 175
+  }];
+}
+
+// Hard GTA 6 Gameplay Gate: reject 100% FULLSCREEN_CAM Just Chatting / pre-game intros unless explicit GTA 6 speech + >=8.5 virality
+const allFullscreenCam = layoutSegments.every(s => s.mode === 'FULLSCREEN_CAM');
+if (allFullscreenCam) {
+  const spokenAll = wordData.map(w => String(w.word || '')).join(' ') + ' ' + String(clipData.assembled_spoken_script || '');
+  const hasGtaSpeech = /\\b(gta\\s*6|grand\\s*theft\\s*auto|vice\\s*city|leonida|lucia|jason|rockstar)\\b/i.test(spokenAll);
+  const vScore = Number(clipData.virality_score ?? clipData.viral_score ?? 8.0);
+  if (!hasGtaSpeech || vScore < 8.5) {
+    return [{ pairedItem: { item: 0 }, json: { _skip_clip: true, skip_reason: 'ABORT_PREGAME_NO_GAMEPLAY: Clip is 100% FULLSCREEN_CAM with no GTA 6 gameplay.', clip_title: clipData.title || '' } }];
+  }
+}
+
 if (useAssHookCaption) {
-  const capStart = "0:00:00.00";
-  const capEnd = formatTimeASS(clipDur);
-  assContent += 'Dialogue: 2,' + capStart + ',' + capEnd + ',ViralCaption,,0,0,0,,{' + BS + 'q2' + BS + 'pos(360,' + captionY + ')}' + hookBanner.text + NL;
+  for (let lsi = 0; lsi < layoutSegments.length; lsi++) {
+    const ls = layoutSegments[lsi];
+    const capStart = formatTimeASS(lsi === 0 ? 0 : ls.start);
+    const capEnd = formatTimeASS(lsi === layoutSegments.length - 1 ? clipDur : ls.end);
+    assContent += 'Dialogue: 2,' + capStart + ',' + capEnd + ',ViralCaption,,0,0,0,,{' + BS + 'q2' + BS + 'pos(360,' + ls.caption_y + ')}' + hookBanner.text + NL;
+  }
 }
 
 // ── FFmpeg Filter Graph with Standardized 9:16 Vertical Stacking ──────────
@@ -2126,57 +2211,163 @@ const overlayGraph = remotionOverlayFile
 const gameYRatio = avatarRowDetected ? "0.20" : "0.10";
 
 let filter = "";
-const srcW = 1920;
-const srcH = 1080;
-let layoutSegments = [];
-try {
-  const ltRaw = require('fs').readFileSync('/files/temp/layout_timeline.json', 'utf8');
-  const ltParsed = JSON.parse(ltRaw);
-  if (ltParsed && Array.isArray(ltParsed.segments) && ltParsed.segments.length > 0) {
-    layoutSegments = ltParsed.segments;
+const srcW = (layoutTimeline && Number(layoutTimeline.width)) || 1920;
+const srcH = (layoutTimeline && Number(layoutTimeline.height)) || 1080;
+
+function buildRenderSegments(baseSegs, zEvents, totalDur) {
+  const validZooms = Array.isArray(zEvents) ? zEvents.filter(z => z && Number(z.end) > Number(z.start) + 0.15 && Number(z.factor) > 1.01) : [];
+  if (validZooms.length === 0) return baseSegs.map(s => Object.assign({}, s, { zoom: null }));
+  const rawPts = [0, totalDur];
+  baseSegs.forEach(s => { rawPts.push(Number(s.start) || 0, Number(s.end) || totalDur); });
+  validZooms.forEach(z => { rawPts.push(Math.max(0, Number(z.start) || 0), Math.min(totalDur, Number(z.end) || totalDur)); });
+  rawPts.sort((a, b) => a - b);
+  const pts = [];
+  for (const p of rawPts) {
+    const cp = Math.max(0, Math.min(totalDur, Math.round(p * 1000) / 1000));
+    if (pts.length === 0 || cp - pts[pts.length - 1] >= 0.12) pts.push(cp);
   }
-} catch (eLt) {}
-if (layoutSegments.length === 0) {
-  layoutSegments = [{ start: 0, end: clipDur, mode: (hasCam && !isVertical) ? 'SPLIT_PIP' : 'FULLSCREEN_GAME', cam_box: (hasCam && !isVertical) ? [camX, camY, camW, camH] : null, face_cx: 0.5, caption_y: (hasCam && !isVertical) ? 420 : 175 }];
+  if (pts[pts.length - 1] < totalDur - 0.12) pts.push(totalDur);
+  else pts[pts.length - 1] = totalDur;
+  const out = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    const st = pts[i], en = pts[i + 1];
+    if (en - st < 0.08) continue;
+    const mid = 0.5 * (st + en);
+    const lseg = baseSegs.find(s => mid >= s.start - 1e-4 && mid <= s.end + 1e-4) || baseSegs[baseSegs.length - 1];
+    const zev = validZooms.find(z => mid >= Number(z.start) - 1e-4 && mid <= Number(z.end) + 1e-4) || null;
+    out.push(Object.assign({}, lseg, {
+      start: st,
+      end: en,
+      zoom: zev ? {
+        type: String(zev.type || 'FACE_PUNCH'),
+        target: String(zev.target || 'CAM'),
+        factor: Math.max(1.04, Math.min(1.35, Number(zev.factor) || 1.18)),
+        focus_x: Number.isFinite(Number(zev.focus_x)) ? Number(zev.focus_x) : 0.5,
+        focus_y: Number.isFinite(Number(zev.focus_y)) ? Number(zev.focus_y) : 0.45
+      } : null
+    }));
+  }
+  return out.length > 0 ? out : baseSegs.map(s => Object.assign({}, s, { zoom: null }));
 }
+
 function buildSegmentFilter(inLabel, outLabel, seg) {
+  const z = seg.zoom;
+  const zf = (z && z.factor > 1.01) ? z.factor : 1.0;
   if (seg.mode === 'FULLSCREEN_CAM') {
-    const fcx = Math.max(0.15, Math.min(0.85, Number(seg.face_cx) || 0.5));
-    return '[' + inLabel + ']crop=trunc(ih*(720/1280)/2)*2:ih:min(max(0' + BS + ',trunc((iw*' + fcx.toFixed(3) + '-ih*(720/1280)/2)/2)*2)' + BS + ',iw-trunc(ih*(720/1280)/2)*2):0,scale=720:1280:flags=fast_bilinear,setsar=1[' + outLabel + ']';
+    const fcx = Math.max(0.15, Math.min(0.85, (z && Number.isFinite(z.focus_x)) ? z.focus_x : (Number(seg.face_cx) || 0.5)));
+    const fcy = Math.max(0.20, Math.min(0.75, (z && Number.isFinite(z.focus_y)) ? z.focus_y : 0.45));
+    if (zf <= 1.01) {
+      return (
+        '[' + inLabel + ']crop=trunc(ih*(720/1280)/2)*2:ih:' +
+        'min(max(0' + BS + ',trunc((iw*' + fcx.toFixed(3) + '-ih*(720/1280)/2)/2)*2)' + BS + ',iw-trunc(ih*(720/1280)/2)*2):0,' +
+        'scale=720:1280:flags=fast_bilinear,setsar=1[' + outLabel + ']'
+      );
+    }
+    const zDiv = zf.toFixed(4);
+    return (
+      '[' + inLabel + ']crop=trunc(ih*(720/1280)/' + zDiv + '/2)*2:trunc(ih/' + zDiv + '/2)*2:' +
+      'min(max(0' + BS + ',trunc((iw*' + fcx.toFixed(3) + '-ow/2)/2)*2)' + BS + ',iw-ow):' +
+      'min(max(0' + BS + ',trunc((ih*' + fcy.toFixed(3) + '-oh*0.45)/2)*2)' + BS + ',ih-oh),' +
+      'scale=720:1280:flags=fast_bilinear,setsar=1[' + outLabel + ']'
+    );
   }
   if (seg.mode === 'SPLIT_PIP') {
     const bx = seg.cam_box ? Number(seg.cam_box[0]) : camX;
     const by = seg.cam_box ? Number(seg.cam_box[1]) : camY;
     const bw = seg.cam_box ? Number(seg.cam_box[2]) : camW;
     const bh = seg.cam_box ? Number(seg.cam_box[3]) : camH;
-    const cwR = Math.max(0.08, Math.min(0.95, bw / srcW)).toFixed(4);
-    const chR = Math.max(0.08, Math.min(0.95, bh / srcH)).toFixed(4);
-    const cxR = Math.max(0.0, Math.min(0.92, bx / srcW)).toFixed(4);
-    const cyR = Math.max(0.0, Math.min(0.92, by / srcH)).toFixed(4);
-    return '[' + inLabel + ']split=2[' + outLabel + '_gc][' + outLabel + '_cc];[' + outLabel + '_cc]crop=trunc(iw*' + cwR + '/2)*2:trunc(ih*' + chR + '/2)*2:trunc(iw*' + cxR + '/2)*2:trunc(ih*' + cyR + '/2)*2,scale=720:420:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=720:420:(iw-ow)/2:(ih-oh)/2,setsar=1[' + outLabel + '_cam];[' + outLabel + '_gc]crop=min(iw' + BS + ',trunc(ih*0.92*(720/860)/2)*2):trunc(ih*0.92/2)*2:(iw-ow)/2:min(trunc(ih*' + gameYRatio + '/2)*2' + BS + ',ih-oh),scale=720:860:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=720:860:(iw-ow)/2:(ih-oh)/2,setsar=1[' + outLabel + '_game];[' + outLabel + '_cam][' + outLabel + '_game]vstack=inputs=2[' + outLabel + ']';
+    const baseCw = Math.max(0.08, Math.min(0.95, bw / srcW));
+    const baseCh = Math.max(0.08, Math.min(0.95, bh / srcH));
+    const baseCx = Math.max(0.0, Math.min(0.92, bx / srcW));
+    const baseCy = Math.max(0.0, Math.min(0.92, by / srcH));
+
+    const applyCamZoom = (z && (z.target === 'CAM' || z.target === 'BOTH') && zf > 1.01) ? zf : 1.0;
+    const applyGameZoom = (z && (z.target === 'GAME' || z.target === 'BOTH') && zf > 1.01) ? zf : 1.0;
+
+    let cwR = baseCw, chR = baseCh, cxR = baseCx, cyR = baseCy;
+    if (applyCamZoom > 1.01) {
+      const fx = Math.max(0.20, Math.min(0.80, Number(z.focus_x) || 0.5));
+      const fy = Math.max(0.20, Math.min(0.65, Number(z.focus_y) || 0.42));
+      cwR = baseCw / applyCamZoom;
+      chR = baseCh / applyCamZoom;
+      cxR = Math.max(baseCx, Math.min(baseCx + baseCw - cwR, baseCx + fx * baseCw - cwR * 0.5));
+      cyR = Math.max(baseCy, Math.min(baseCy + baseCh - chR, baseCy + fy * baseCh - chR * 0.45));
+    }
+
+    let gameCropExpr = 'crop=min(iw' + BS + ',trunc(ih*0.92*(720/860)/2)*2):trunc(ih*0.92/2)*2:(iw-ow)/2:min(trunc(ih*' + gameYRatio + '/2)*2' + BS + ',ih-oh)';
+    if (applyGameZoom > 1.01) {
+      const ghF = (0.92 / applyGameZoom).toFixed(4);
+      const gx = Math.max(0.25, Math.min(0.75, Number(z.focus_x) || 0.5));
+      const gy = Math.max(0.25, Math.min(0.75, Number(z.focus_y) || 0.5));
+      const xShift = ((gx - 0.5) * (applyGameZoom - 1.0)).toFixed(4);
+      const yExtra = (Math.max(0, gy - 0.35) * 0.92 * (1.0 - 1.0 / applyGameZoom)).toFixed(4);
+      gameCropExpr =
+        'crop=min(iw' + BS + ',trunc(ih*' + ghF + '*(720/860)/2)*2):trunc(ih*' + ghF + '/2)*2:' +
+        'min(max(0' + BS + ',trunc(((iw-ow)/2+ow*(' + xShift + '))/2)*2)' + BS + ',iw-ow):' +
+        'min(max(0' + BS + ',trunc(ih*(' + gameYRatio + '+' + yExtra + ')/2)*2)' + BS + ',ih-oh)';
+    }
+
+    return (
+      '[' + inLabel + ']split=2[' + outLabel + '_gc][' + outLabel + '_cc];' +
+      '[' + outLabel + '_cc]crop=trunc(iw*' + cwR.toFixed(4) + '/2)*2:trunc(ih*' + chR.toFixed(4) + '/2)*2:trunc(iw*' + cxR.toFixed(4) + '/2)*2:trunc(ih*' + cyR.toFixed(4) + '/2)*2,' +
+      'scale=720:420:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=720:420:(iw-ow)/2:(ih-oh)/2,setsar=1[' + outLabel + '_cam];' +
+      '[' + outLabel + '_gc]' + gameCropExpr + ',' +
+      'scale=720:860:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=720:860:(iw-ow)/2:(ih-oh)/2,setsar=1[' + outLabel + '_game];' +
+      '[' + outLabel + '_cam][' + outLabel + '_game]vstack=inputs=2[' + outLabel + ']'
+    );
   }
-  return '[' + inLabel + ']crop=min(iw' + BS + ',trunc(ih*0.86*(720/1280)/2)*2):trunc(ih*0.86/2)*2:(iw-ow)/2:min(trunc(ih*0.11/2)*2' + BS + ',ih-oh),scale=720:1280:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=720:1280:(iw-ow)/2:(ih-oh)/2,setsar=1[' + outLabel + ']';
+  if (zf > 1.01) {
+    const ghF = (0.86 / zf).toFixed(4);
+    const gx = Math.max(0.25, Math.min(0.75, (z && Number.isFinite(z.focus_x)) ? z.focus_x : 0.5));
+    const gy = Math.max(0.25, Math.min(0.75, (z && Number.isFinite(z.focus_y)) ? z.focus_y : 0.5));
+    const xShift = ((gx - 0.5) * (zf - 1.0)).toFixed(4);
+    const yExtra = (Math.max(0, gy - 0.35) * 0.86 * (1.0 - 1.0 / zf)).toFixed(4);
+    return (
+      '[' + inLabel + ']crop=min(iw' + BS + ',trunc(ih*' + ghF + '*(720/1280)/2)*2):trunc(ih*' + ghF + '/2)*2:' +
+      'min(max(0' + BS + ',trunc(((iw-ow)/2+ow*(' + xShift + '))/2)*2)' + BS + ',iw-ow):' +
+      'min(max(0' + BS + ',trunc(ih*(0.11+' + yExtra + ')/2)*2)' + BS + ',ih-oh),' +
+      'scale=720:1280:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=720:1280:(iw-ow)/2:(ih-oh)/2,setsar=1[' + outLabel + ']'
+    );
+  }
+  return (
+    '[' + inLabel + ']crop=min(iw' + BS + ',trunc(ih*0.86*(720/1280)/2)*2):trunc(ih*0.86/2)*2:(iw-ow)/2:min(trunc(ih*0.11/2)*2' + BS + ',ih-oh),' +
+    'scale=720:1280:force_original_aspect_ratio=increase:flags=fast_bilinear,crop=720:1280:(iw-ow)/2:(ih-oh)/2,setsar=1[' + outLabel + ']'
+  );
 }
-if (layoutSegments.length === 1) {
-  filter = buildSegmentFilter('0:v', 'base', layoutSegments[0]) + ';' + overlayGraph;
+
+const renderSegments = buildRenderSegments(layoutSegments, zoomEvents, clipDur);
+if (renderSegments.length === 1) {
+  filter = buildSegmentFilter('0:v', 'base', renderSegments[0]) + ';' + overlayGraph;
 } else {
   const segParts = [];
   const concatLabels = [];
-  const splitLabels = layoutSegments.map((_, i) => '[sv' + i + ']').join('');
-  segParts.push('[0:v]split=' + layoutSegments.length + splitLabels);
-  for (let i = 0; i < layoutSegments.length; i++) {
-    const s = layoutSegments[i];
+  const splitLabels = renderSegments.map((_, i) => '[sv' + i + ']').join('');
+  segParts.push('[0:v]split=' + renderSegments.length + splitLabels);
+  for (let i = 0; i < renderSegments.length; i++) {
+    const s = renderSegments[i];
     const st = (i === 0 ? 0 : s.start).toFixed(3);
-    const en = (i === layoutSegments.length - 1 ? clipDur : s.end).toFixed(3);
+    const en = (i === renderSegments.length - 1 ? clipDur : s.end).toFixed(3);
     segParts.push('[sv' + i + ']trim=start=' + st + ':end=' + en + ',setpts=PTS-STARTPTS[tr' + i + ']');
     segParts.push(buildSegmentFilter('tr' + i, 'segout' + i, s));
     concatLabels.push('[segout' + i + ']');
   }
-  segParts.push(concatLabels.join('') + 'concat=n=' + layoutSegments.length + ':v=1:a=0[base]');
+  segParts.push(concatLabels.join('') + 'concat=n=' + renderSegments.length + ':v=1:a=0[base]');
   filter = segParts.join(';') + ';' + overlayGraph;
 }
 
-const title = (clipData.title || "output_clip").replace(/[\\/\\"'<>|&;:]/g, '_').trim();
+const INTERNAL_STEM_RE = /^(?:GTA6[_\\s](?:Peak[_\\s])?Clip[_\\s]\\d+|.*_Backup_Clip|Highlight[_\\s]+Moment(?:[_\\s]*#?\\d+)?|output_clip|clip[_\\s]*\\d+)$/i;
+function sanitizeFilenameStem(rawT, fallbackCap) {
+  let base = String(rawT || "").trim();
+  if (!base || INTERNAL_STEM_RE.test(base)) {
+    base = String(fallbackCap || "").trim();
+  }
+  base = base.replace(/[\\/\\\\"'<>|&;:$\`?*]/g, '_').replace(/\\s+/g, ' ').replace(/_+/g, '_').replace(/^[_\\s.]+|[_\\s.]+$/g, '').trim();
+  if (!base || INTERNAL_STEM_RE.test(base)) {
+    base = 'GTA6_Clip_' + Date.now();
+  }
+  return base.substring(0, 80);
+}
+const title = sanitizeFilenameStem(clipData.title, rawCaption);
 const outputFile = "/files/outputs/" + title + ".mp4";
 const extraInputs = overlayInput ? (' ' + overlayInput) : "";
 
@@ -2188,7 +2379,7 @@ try {
   fs.writeFileSync('/files/temp/subs.ass', assContent, 'utf-8');
 } catch(e) {}
 
-return [{json: {command: cmd}, binary: {data: {data: Buffer.from(assContent).toString('base64'), mimeType: 'text/plain', fileName: 'subs.ass'}}}];
+return [{json: {command: cmd, resolved_hook: rawCaption, resolved_stem: title}, binary: {data: {data: Buffer.from(assContent).toString('base64'), mimeType: 'text/plain', fileName: 'subs.ass'}}}];
 `,
     };
 
