@@ -346,10 +346,12 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
         self.assertIn(200.0, peaks)
         self.assertNotIn(220.0, peaks)  # Within min spacing of 200s
         self.assertGreater(cands[0]["z_chat_lagged"], 3.0)
-        # Tight 44.0s window: peak at 200 -> w_start = 170.0 (200 - 30.0), w_end = 214.0 (200 + 14.0)
-        self.assertEqual(cands[0]["window_start"], 170.0)
-        self.assertGreaterEqual(cands[0]["window_duration"], 35.0)
-        self.assertLessEqual(cands[0]["window_duration"], 48.0)
+        # 2.5m Screenplay window: peak at 200 -> w_start = 135.0 (200 - 65.0) or trimmed to active speech
+        self.assertGreaterEqual(cands[0]["window_start"], 130.0)
+        self.assertLessEqual(cands[0]["window_start"], 195.0)
+        self.assertGreaterEqual(cands[0]["window_duration"], 24.0)
+        self.assertLessEqual(cands[0]["window_duration"], 160.0)
+        self.assertTrue(cands[0].get("screenplay_lines"))
 
     def test_vision_director_normalization_and_bracket_strip(self):
         cands = [{
@@ -385,10 +387,10 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
         self.assertNotEqual(cl["hook_caption"], "VIRAL MOMENT")
         self.assertEqual(cl["memes"][0]["file"], "vine-boom-sound-effect_KT89XIq.mp3")
 
-        # NSFW shield filters out unsafe clips
+        # NSFW shield filters out unsafe clips cleanly without resurrecting fake fallback clips
         nsfw_parsed = {"clips": [{"candidate_id": "cand_1", "is_nsfw_or_unsafe": True, "hook_caption": "BAD CLIP", "segments": [{"start": 102.0, "end": 135.0}]}]}
         fb_nsfw = vision_director.normalize_director_clips(nsfw_parsed, cands, memes)
-        self.assertEqual(fb_nsfw["clips"][0]["is_nsfw_or_unsafe"], False)
+        self.assertEqual(fb_nsfw["clips"], [])
 
     def test_auditor_part1_loophole_closures(self):
         words = [
@@ -1477,6 +1479,101 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             self.assertIn("zoom_choreographer.py", txt, f"{rel} missing zoom_choreographer.py")
             self.assertIn("buildRenderSegments", txt, f"{rel} missing buildRenderSegments")
             self.assertIn("dynamic_jumpcut_engine.py", txt, f"{rel} missing dynamic_jumpcut_engine.py")
+
+    def test_signal_first_screenplay_and_scout_editor_mapreduce(self):
+        """Verify Step 1: 60s rolling Z-score, 2.5m Screenplay, ~10% NPC-roast speech floor, 3.5m sliding fallback, Dec 2026 Scout/Editor models, per-window game isolation, and zero fake templates."""
+        from unittest.mock import patch
+
+        # 1) Model constants updated for Dec 1, 2026
+        self.assertEqual(vision_director.SCOUT_MODELS[0], "gemini-3.5-flash-lite")
+        self.assertEqual(vision_director.EDITOR_MODELS[0], "gemini-3-flash-preview")
+        self.assertFalse(hasattr(vision_director, "_TOPIC_HOOK_KEYWORDS"))
+
+        # 2) ~10% speech floor keeps NPC-roast window (~14% streamer speech) & formats enriched Screenplay lines
+        raw_bins = {t: {"db": -30.0, "z_db": 0.0, "spec_boost": 0.0, "audio_score": 0.0} for t in range(1800)}
+        raw_bins[361] = {"db": -9.0, "z_db": 3.4, "spec_boost": 0.4, "audio_score": 4.76}
+        chat_info = {
+            "scores": {360: 4.5, 361: 5.0},
+            "meta": {361: {"z": 4.2, "msg_rate": 42.0, "hype_tokens": ["LMAO", "NO WAY"], "msgs": ["LMAO", "NO WAY"]}},
+        }
+        face_info = {"enabled": True, "scores": {361: 1.8}, "med_mouth": 0.02, "mouth_by_sec": {}}
+        npc_sents = [
+            {"start": 338.0, "end": 352.0, "text": "Hey man nice shirt, did you lose a bet with a flamingo?", "word_count": 11, "speaker_tag": "[NPC_OR_OTHER_VOICE]", "is_viewer_voice": True, "tags": []},
+            {"start": 353.0, "end": 360.0, "text": "Walk faster before your hairline runs away too.", "word_count": 8, "speaker_tag": "[NPC_OR_OTHER_VOICE]", "is_viewer_voice": True, "tags": []},
+            {"start": 360.5, "end": 376.0, "text": "BRO DID AN NPC JUST ROAST MY HAIRLINE?!", "word_count": 8, "speaker_tag": "[STREAMER]", "is_viewer_voice": False, "tags": []},
+            {"start": 395.0, "end": 405.0, "text": "Wait let me clip that right now.", "word_count": 7, "speaker_tag": "[STREAMER]", "is_viewer_voice": False, "tags": []},
+            {"start": 410.0, "end": 420.0, "text": "That was personal for real.", "word_count": 5, "speaker_tag": "[STREAMER]", "is_viewer_voice": False, "tags": []},
+            {"start": 425.0, "end": 438.0, "text": "We keep moving down the boardwalk.", "word_count": 6, "speaker_tag": "[STREAMER]", "is_viewer_voice": False, "tags": []},
+        ]
+        cands = peak_builder.extract_top_candidates(1800.0, npc_sents, {"median_db": -30.0, "raw_bins": raw_bins}, chat_info, face_info, top_k=6)
+        self.assertTrue(len(cands) >= 1)
+        sp_blob = "\n".join(cands[0]["screenplay_lines"])
+        self.assertIn("Audio: SCREAM +3.4", sp_blob)
+        self.assertIn("Chat: 42.0/s", sp_blob)
+
+        # 3) Flat audio + no chat triggers 3.5-minute sliding window fallback
+        flat_bins = {t: {"db": -30.0, "z_db": 0.0, "spec_boost": 0.0, "audio_score": 0.0} for t in range(900)}
+        flat_sents = [
+            {"start": 50.0 + i * 25.0, "end": 62.0 + i * 25.0, "text": f"Sentence number {i} talking about the mission.", "word_count": 7, "speaker_tag": "[STREAMER]", "is_viewer_voice": False, "tags": []}
+            for i in range(32)
+        ]
+        slide_cands = peak_builder.extract_top_candidates(900.0, flat_sents, {"median_db": -30.0, "raw_bins": flat_bins}, {"scores": {}, "meta": {}}, {"enabled": False, "scores": {}}, top_k=6)
+        self.assertTrue(len(slide_cands) >= 2)
+        self.assertTrue(all(c.get("is_sliding_fallback") for c in slide_cands))
+
+        # 4) Map-Reduce Scout -> Editor: rejects INTRO_MONTAGE & score<8, preserves Fortnite vs GTA 6 per-window game, zero fake templates
+        cand_intro = {
+            "candidate_id": "cand_1", "window_start": 20.0, "window_end": 170.0, "peak_time": 80.0,
+            "streamer_speech_ratio": 0.05, "raw_text": "80s synthwave music intro", "screenplay_lines": ["[01:20.0 | [STREAMER]] (Audio: Normal) \"Let's go.\""],
+        }
+        cand_fortnite = {
+            "candidate_id": "cand_2", "window_start": 710.0, "window_end": 860.0, "peak_time": 766.0,
+            "streamer_speech_ratio": 0.45, "raw_text": "Watch this shockwave play straight into the storm.",
+            "screenplay_lines": ["[12:22.4 | [STREAMER]] (Audio: Elevated +1.4σ) \"Watch this shockwave play.\"", "[12:46.3 | [STREAMER]] (Audio: SCREAM +3.6σ) \"I bounced off the tree into storm!\""],
+        }
+        cand_boring = {
+            "candidate_id": "cand_3", "window_start": 1000.0, "window_end": 1150.0, "peak_time": 1060.0,
+            "streamer_speech_ratio": 0.40, "raw_text": "Calling a taxi and walking slowly.",
+            "screenplay_lines": ["[17:40.0 | [STREAMER]] (Audio: Normal) \"Calling a taxi.\""],
+        }
+
+        def fake_gemini(parts, candidates, api_keys, models, temperature=0.25):
+            txt = parts[0]["text"] if isinstance(parts, list) else str(parts)
+            if "Pass-1 Shorts Scout" in txt:
+                if "cand_1" in txt:
+                    return json.dumps({"candidate_id": "cand_1", "footage_type": "INTRO_MONTAGE", "detected_game": "GTA 6", "is_nsfw_or_unsafe": False, "hook_score": 4, "completeness_score": 3, "payoff_score": 2, "overall_score": 3.0, "one_sentence_pitch": "Stream intro music montage."}), {"provider": "gemini_vision", "model": models[0]}
+                if "cand_2" in txt:
+                    return json.dumps({"candidate_id": "cand_2", "footage_type": "ACTIVE_GAMEPLAY", "detected_game": "Fortnite", "is_nsfw_or_unsafe": False, "hook_score": 9, "completeness_score": 9, "payoff_score": 9, "overall_score": 9.0, "one_sentence_pitch": "He bragged about a shockwave play and bounced straight into the storm."}), {"provider": "gemini_vision", "model": models[0]}
+                return json.dumps({"candidate_id": "cand_3", "footage_type": "ACTIVE_GAMEPLAY", "detected_game": "GTA 6", "is_nsfw_or_unsafe": False, "hook_score": 4, "completeness_score": 5, "payoff_score": 4, "overall_score": 4.5, "one_sentence_pitch": "Just calling a taxi."}), {"provider": "gemini_vision", "model": models[0]}
+            # Pass-2 Editor
+            return json.dumps({
+                "candidate_id": "cand_2", "detected_game": "Fortnite",
+                "title": "Shockwave Play Went Into Storm",
+                "yt_title": "He bragged about a Fortnite shockwave play right before bouncing into storm",
+                "hook_caption": "Famous last words before that shockwave",
+                "desc_line": "Bragged mid-air and immediately bounced off a tree into the storm.",
+                "comment_hook": "rate that tree bounce out of 10",
+                "grounding_quote": "shockwave play", "climax_quote": "bounced off the tree",
+                "visual_evidence": "Player shockwaves mid-air and hits a tree toward the storm.",
+                "start_time": 738.0, "end_time": 772.0, "payoff_time": 766.0,
+                "segments": [{"start": 738.0, "end": 772.0, "role": "CONTINUOUS_ARC"}],
+                "virality_score": 9.0,
+            }), {"provider": "gemini_vision", "model": models[0]}
+
+        with patch.object(vision_director, "call_gemini_vision", side_effect=fake_gemini):
+            winners, audit = vision_director.run_scout_pass([cand_intro, cand_fortnite, cand_boring], {}, ["fake_key"], [], workers=2)
+            self.assertEqual(len(winners), 1)
+            self.assertEqual(winners[0]["candidate_id"], "cand_2")
+            self.assertEqual(winners[0]["detected_game"], "Fortnite")
+            self.assertEqual(len(audit), 3)
+
+            ed_clips, _ = vision_director.run_editor_pass(winners, ["vine-boom-sound-effect_KT89XIq.mp3"], ["fake_key"], [], max_clips=4, workers=2)
+            norm = vision_director.normalize_director_clips({"clips": ed_clips}, winners, ["vine-boom-sound-effect_KT89XIq.mp3"])
+            self.assertEqual(len(norm["clips"]), 1)
+            self.assertEqual(norm["clips"][0]["detected_game"], "Fortnite")
+            self.assertNotIn("gta 6", norm["clips"][0]["yt_title"].lower())
+            self.assertGreaterEqual(norm["clips"][0]["total_duration_sec"], 25.0)
+            self.assertLessEqual(norm["clips"][0]["total_duration_sec"], 45.0)
 
 
 if __name__ == "__main__":

@@ -10,13 +10,15 @@ and deterministic fallback), and outputs rich clip objects directly compatible
 with `5. Split Clips` and `Create Subtitle Binary` (eliminating Context Merge Agent).
 """
 
-from bisect import bisect_left
 import argparse
 import base64
+from bisect import bisect_left
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -28,14 +30,18 @@ GEMINI_KEY_FILES = [
     "/files/temp/all_ai_creds.json",
 ]
 
-DEFAULT_MODELS = [
+SCOUT_MODELS = [
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-3.5-flash",
-    "gemini-3.8-flash",
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
 ]
+
+EDITOR_MODELS = [
+    "gemini-3-flash-preview",
+    "gemini-3.6-flash",
+    "gemini-3.5-flash",
+]
+
+DEFAULT_MODELS = EDITOR_MODELS
 
 GTA6_ARCHETYPES = [
     "OPEN_WORLD_CHAOS_OR_COP_CHASE",
@@ -157,15 +163,15 @@ def is_garbage_title_or_hook(text: str, transcript: str = "") -> bool:
 def _target_clip_range(candidates: list, cand_doc: dict | None = None) -> tuple[int, int]:
     if isinstance(cand_doc, dict) and cand_doc.get("recommended_max_clips"):
         return (
-            int(cand_doc.get("recommended_min_clips") or 2),
-            min(10, int(cand_doc.get("recommended_max_clips") or 10)),
+            int(cand_doc.get("recommended_min_clips") or 0),
+            min(6, int(cand_doc.get("recommended_max_clips") or 4)),
         )
     max_t = max([float(c.get("window_end", 0.0)) for c in (candidates or [])] + [0.0])
     if max_t > 0.0 and max_t < 480.0 and len(candidates) <= 6:
-        return 2, 3
+        return 0, 2
     if max_t > 0.0 and max_t <= 1500.0 and len(candidates) <= 10:
-        return 4, 6
-    return 6, 10
+        return 0, 3
+    return 0, 4
 
 
 def _load_json(path: str):
@@ -503,7 +509,334 @@ def call_mistral_fallback(prompt_text: str, mistral_keys: list, model: str = "mi
     return None, {"provider": "none", "error": last_err or "no_mistral_key", "grids_attached": 0}
 
 
-def call_gemini_vision(parts_or_prompt, candidates: list, api_keys: list, models: list):
+def _parse_json_payload(raw_txt: str):
+    cleaned = str(raw_txt or "").replace("```json", "").replace("```", "").strip()
+    if not cleaned:
+        return None
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        m_obj = re.search(r"\{[\s\S]*\}", cleaned)
+        m_arr = re.search(r"\[[\s\S]*\]", cleaned)
+        cand_str = (m_arr.group(0) if (cleaned.startswith("[") and m_arr) else (m_obj.group(0) if m_obj else (m_arr.group(0) if m_arr else cleaned)))
+        try:
+            return json.loads(cand_str)
+        except Exception:
+            return None
+
+
+def _attach_candidate_grid(cand: dict, parts: list) -> int:
+    gp = str((cand or {}).get("grid_path") or "")
+    if gp and os.path.exists(gp):
+        try:
+            b64 = base64.b64encode(open(gp, "rb").read()).decode("utf-8")
+            parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+            return 1
+        except Exception:
+            pass
+    return 0
+
+
+def _screenplay_block(cand: dict, max_lines: int = 80) -> str:
+    sp = cand.get("screenplay_lines") or cand.get("transcript_lines") or []
+    if not sp:
+        return "(No clear speech in window)"
+    return "\n    ".join(str(x) for x in sp[:max_lines])
+
+
+def build_scout_parts(cand: dict, summary_doc: dict | None = None, streamer_handle: str = "") -> tuple[list, str, int]:
+    """Build focused Pass 1 Scout prompt (1 candidate screenplay + its 3x3 JPEG grid)."""
+    cid = cand.get("candidate_id", f"cand_{cand.get('rank', 1)}")
+    w0, w1 = float(cand.get("window_start", 0.0)), float(cand.get("window_end", 0.0))
+    tp = float(cand.get("peak_time", 0.0))
+    chats = " | ".join(str(m) for m in (cand.get("chat_samples") or [])[:4])
+    tx_block = _screenplay_block(cand, max_lines=75)
+    hint_game = (summary_doc or {}).get("game") or ""
+    creator_ctx = f" | Streamer: {streamer_handle}" if streamer_handle else ""
+    hint_ctx = f" | Stream hint: {hint_game}" if hint_game else ""
+
+    prompt = (
+        "You are the Pass-1 Shorts Scout. Inspect ONLY this single ~2.5-minute stream window\n"
+        "(its enriched Screenplay transcript + its 3x3 JPEG storyboard grid).\n"
+        "Your job is strict quality filtering—reject boring walking, silent cutscenes, intro montages,\n"
+        "rolling credits, menus/browsers, and moments that make no sense without watching the whole stream.\n\n"
+        f"WINDOW: {cid} [{w0:.1f}s - {w1:.1f}s] | Peak: t={tp:.1f}s{creator_ctx}{hint_ctx}\n"
+        f"Signals: z_dB={cand.get('z_db', 0):.1f} | z_chat={cand.get('z_chat_lagged', 0):.1f} | hm={cand.get('heatmap_value', 0):.2f} | streamer_speech={int(round(float(cand.get('streamer_speech_ratio', 1.0 - float(cand.get('streamer_silence_ratio', 0.0)))) * 100))}%\n"
+        f"ChatSamples: {chats or 'None'}\n"
+        f"Timestamps burned on grid tiles: {cand.get('frame_timestamps', [])}\n"
+        f"SCREENPLAY:\n    {tx_block}\n\n"
+        "RULES:\n"
+        "1. `detected_game`: Identify the EXACT game visible/spoken in THIS window ONLY (e.g. 'GTA 6', 'Fortnite', 'Valorant', 'Roblox', 'Minecraft', 'Just Chatting', 'Unknown'). Never assume GTA 6 if the grid/text shows another game.\n"
+        "2. `footage_type`: Classify strictly as one of:\n"
+        "   - `ACTIVE_GAMEPLAY`: Real gameplay with action, NPC interaction, chase, fight, clutch, or comedic banter.\n"
+        "   - `CUTSCENE`: Non-interactive story cutscene.\n"
+        "   - `INTRO_MONTAGE`: Stream starting soon, music montage, hype trailer, or intro reel.\n"
+        "   - `CREDITS_OR_MENU`: Rolling end credits, settings/pause/EULA/loading screen.\n"
+        "   - `JUST_CHATTING` or `BROWSER_OR_DASHBOARD`: Fullscreen webcam talking, Discord, Chrome/YouTube browsing.\n"
+        "3. `is_nsfw_or_unsafe`: true if nudity, strip club, sexually explicit, or graphic TOS gore.\n"
+        "4. Score 1-10 (`hook_score`, `completeness_score`, `payoff_score`, `overall_score`).\n"
+        "   - Only give `overall_score >= 8` if there is a CLEAR setup + escalation + payoff that works standalone as a 25-45s Short.\n"
+        "   - Give <= 5 for aimless driving/walking, routine lockpicking/looting, silent sightseeing, or music montages.\n"
+        "5. `one_sentence_pitch`: 1 concrete sentence describing what actually happens in this window.\n\n"
+        "OUTPUT STRICT JSON ONLY:\n"
+        "{\n"
+        f"  \"candidate_id\": \"{cid}\",\n"
+        "  \"footage_type\": \"ACTIVE_GAMEPLAY\",\n"
+        "  \"detected_game\": \"GTA 6\",\n"
+        "  \"is_nsfw_or_unsafe\": false,\n"
+        "  \"hook_score\": 8,\n"
+        "  \"completeness_score\": 8,\n"
+        "  \"payoff_score\": 9,\n"
+        "  \"overall_score\": 8.5,\n"
+        "  \"one_sentence_pitch\": \"...\",\n"
+        "  \"reject_reason\": \"\"\n"
+        "}"
+    )
+    parts = [{"text": prompt}]
+    attached = _attach_candidate_grid(cand, parts)
+    return parts, prompt, attached
+
+
+def _scout_passes_gate(scout_res: dict, cand: dict) -> tuple[bool, str]:
+    if not isinstance(scout_res, dict):
+        return False, "invalid_scout_json"
+    if scout_res.get("is_nsfw_or_unsafe") is True:
+        return False, "nsfw_or_unsafe"
+    ftype = str(scout_res.get("footage_type") or "").upper().strip()
+    score = float(scout_res.get("overall_score") or 0.0)
+    sp_ratio = float(cand.get("streamer_speech_ratio") if cand.get("streamer_speech_ratio") is not None else (1.0 - float(cand.get("streamer_silence_ratio") or 0.0)))
+    if ftype in ("INTRO_MONTAGE", "CREDITS_OR_MENU", "JUST_CHATTING", "BROWSER_OR_DASHBOARD"):
+        return False, f"rejected_footage_type:{ftype}"
+    if ftype == "CUTSCENE":
+        if sp_ratio < 0.45 or score < 8.5:
+            return False, f"passive_cutscene:speech={sp_ratio:.2f},score={score:.1f}"
+    elif ftype and ftype != "ACTIVE_GAMEPLAY":
+        return False, f"unknown_footage_type:{ftype}"
+    if score < 8.0:
+        return False, f"score_below_8:{score:.1f}"
+    return True, ""
+
+
+def run_scout_pass(
+    candidates: list,
+    summary_doc: dict,
+    api_keys: list,
+    mistral_keys: list,
+    streamer_handle: str = "",
+    workers: int = 2,
+) -> tuple[list, list]:
+    """Pass 1 (Scout): Score each 2.5m window independently with Flash-Lite & keep only 8+ ACTIVE_GAMEPLAY."""
+    if not candidates:
+        return [], []
+    eff_workers = max(1, min(3, int(workers or 2)))
+
+    def _eval_one(idx_c):
+        idx, cand = idx_c
+        if idx > 0:
+            time.sleep(min(1.5, 0.45 * (idx % eff_workers)))
+        parts, text_prompt, attached = build_scout_parts(cand, summary_doc=summary_doc, streamer_handle=streamer_handle)
+        raw, meta = (None, {"provider": "none"})
+        if api_keys:
+            raw, meta = call_gemini_vision(parts, [cand], api_keys, SCOUT_MODELS, temperature=0.15)
+        if not raw and mistral_keys:
+            raw, meta = call_mistral_fallback(text_prompt, mistral_keys, model="mistral-small-latest")
+        parsed = _parse_json_payload(raw) if raw else None
+        ok, reason = _scout_passes_gate(parsed, cand)
+        return idx, cand, parsed, ok, reason, meta, attached
+
+    results = []
+    with ThreadPoolExecutor(max_workers=eff_workers) as ex:
+        results = list(ex.map(_eval_one, enumerate(candidates)))
+
+    winners = []
+    audit_log = []
+    for _, cand, parsed, ok, reason, meta, _ in results:
+        cid = cand.get("candidate_id")
+        sc_score = float((parsed or {}).get("overall_score") or 0.0)
+        audit_log.append({
+            "candidate_id": cid,
+            "passed": ok,
+            "reason": reason or (parsed or {}).get("reject_reason") or "",
+            "overall_score": sc_score,
+            "footage_type": (parsed or {}).get("footage_type"),
+            "detected_game": (parsed or {}).get("detected_game"),
+            "pitch": (parsed or {}).get("one_sentence_pitch", ""),
+            "provider": meta.get("provider"),
+            "model": meta.get("model"),
+        })
+        if ok:
+            enriched_cand = dict(cand)
+            enriched_cand["scout"] = parsed
+            enriched_cand["detected_game"] = str(parsed.get("detected_game") or (summary_doc or {}).get("game") or "Gaming").strip()
+            enriched_cand["scout_pitch"] = str(parsed.get("one_sentence_pitch") or "").strip()
+            enriched_cand["scout_score"] = sc_score
+            winners.append(enriched_cand)
+
+    winners.sort(key=lambda c: float(c.get("scout_score") or 0.0), reverse=True)
+    return winners, audit_log
+
+
+EDITOR_FEW_SHOT_EXAMPLES = """FEW-SHOT EXAMPLES (2.5-min Screenplay -> 25s-45s Setup/Payoff EDL):
+
+Example 1 (Vehicle/Cop Chaos — skips 55s of aimless driving, cuts right on setup):
+- Screenplay excerpt:
+  [01:02.0 | STREAMER] (Audio: Normal | Chat: 1/s) "Okay we need to find a repair shop."
+  [01:41.2 | STREAMER] (Audio: Normal | Chat: 2/s) "Wait, why is that police cruiser staring at me?"
+  [01:48.6 | STREAMER] (Audio: Elevated +1.3σ | Chat: 5/s) "Bro I didn't even touch him, watch me thread this alley at 120."
+  [02:04.1 | STREAMER] (Audio: SCREAM +3.8σ | WPM: 220 | Chat: 44/s "LMAO", "WASTED") "NO WAY HE BLOCKED BOTH ENDS! WE'RE BOXED IN!"
+  [02:09.8 | STREAMER] (Audio: LOUD +2.1σ | Chat: 31/s "LMAO") "Alright, yeah, I deserved that ticket."
+  [02:35.0 | STREAMER] (Audio: Normal | Chat: 2/s) "Anyway let's check the map."
+- Winning EDL:
+  start_time: 101.2 (01:41.2), end_time: 132.4 (02:12.4), payoff_time: 124.1 (dur = 31.2s)
+  title: "Police Cruiser Boxed Him In", yt_title: "He tried threading an alley at 120 in GTA 6 and got instantly boxed in", hook_caption: "He thought he could thread that alley", desc_line: "Bro swore he had room at 120 mph before two cruisers sealed both exits.", comment_hook: "how did he even fit between those barriers"
+
+Example 2 (NPC Encounter / Roast — NPC speaks most of setup, streamer laughs at payoff):
+- Screenplay excerpt:
+  [05:10.0 | STREAMER] (Audio: Normal | Chat: 1/s) "Let's walk down the boardwalk."
+  [05:38.0 | NPC_OR_OTHER_VOICE] (Audio: Normal | Chat: 3/s) "Hey man, nice shirt. Did you lose a bet with a flamingo?"
+  [05:44.5 | STREAMER] (Audio: Normal | Chat: 6/s) "Wait, is he talking to me?"
+  [05:49.0 | NPC_OR_OTHER_VOICE] (Audio: Elevated +1.2σ | Chat: 12/s) "Yeah I'm talking to you, walk faster before your hairline runs away too."
+  [06:01.2 | STREAMER] (Audio: SCREAM +3.2σ | Chat: 39/s "LMAO", "NO WAY") "BRO DID AN NPC JUST ROAST MY HAIRLINE?!"
+  [06:06.8 | STREAMER] (Audio: LOUD +2.0σ | Chat: 28/s) "Nah that was personal."
+- Winning EDL:
+  start_time: 338.0 (05:38.0), end_time: 368.5 (06:08.5), payoff_time: 361.2 (dur = 30.5s)
+  title: "NPC Roasted His Hairline Live", yt_title: "This GTA 6 boardwalk NPC violated him out of nowhere", hook_caption: "This NPC made it personal immediately", desc_line: "One casual walk down the boardwalk turned into an unprovoked hairline roast.", comment_hook: "that NPC woke up choosing violence"
+
+Example 3 (Multi-Game Hubris Karma — respects detected_game='Fortnite', zero GTA 6 bleed):
+- Screenplay excerpt:
+  [12:15.0 | STREAMER] (Audio: Normal | Chat: 2/s) "Top three left, easy lobby."
+  [12:22.4 | STREAMER] (Audio: Elevated +1.4σ | Chat: 8/s) "Watch this shockwave play, nobody in this lobby can track me mid-air."
+  [12:38.1 | STREAMER] (Audio: Normal | Chat: 14/s) "Wait why am I still falling toward the storm edge—"
+  [12:46.3 | STREAMER] (Audio: SCREAM +3.6σ | WPM: 210 | Chat: 52/s "L", "LMAO") "I BOUNCED OFF THE TREE INTO ZERO GRAVITY! NO!"
+  [12:52.0 | STREAMER] (Audio: LOUD +2.2σ | Chat: 30/s) "I hate this game so much."
+- Winning EDL:
+  start_time: 742.4 (12:22.4), end_time: 774.2 (12:54.2), payoff_time: 766.3 (dur = 31.8s)
+  title: "Shockwave Play Went Straight To Storm", yt_title: "He called an easy Fortnite win right before bouncing into the storm", hook_caption: "Famous last words before that shockwave", desc_line: "Bragged about nobody tracking him mid-air and immediately bounced off a tree.", comment_hook: "rate that tree bounce out of 10"
+"""
+
+
+def build_editor_parts(cand: dict, meme_files: list, streamer_handle: str = "") -> tuple[list, str, int]:
+    """Build focused Pass 2 Editor prompt for ONE winning 8+ window."""
+    cid = cand.get("candidate_id", "cand_1")
+    w0, w1 = float(cand.get("window_start", 0.0)), float(cand.get("window_end", 0.0))
+    tp = float(cand.get("peak_time", 0.0))
+    scout = cand.get("scout") or {}
+    game = str(cand.get("detected_game") or scout.get("detected_game") or "Gaming").strip()
+    pitch = str(cand.get("scout_pitch") or scout.get("one_sentence_pitch") or "").strip()
+    tx_block = _screenplay_block(cand, max_lines=90)
+    memes_str = ", ".join(meme_files[:20])
+    creator_ctx = f"- Streamer: {streamer_handle}\n" if streamer_handle else ""
+
+    prompt = (
+        "You are the Pass-2 Shorts Editor. Cut ONE tight, high-retention 25s-45s vertical Short\n"
+        "from this single pre-vetted ~2.5-minute Screenplay window and its 3x3 JPEG grid.\n\n"
+        f"WINDOW CONTEXT:\n"
+        f"- Candidate: {cid} | Bounds: [{w0:.2f}s - {w1:.2f}s] | Peak: t={tp:.1f}s\n"
+        f"{creator_ctx}"
+        f"- Game (USE THIS EXACT GAME, DO NOT MIX OTHER GAMES): {game}\n"
+        f"- Scout Pitch: {pitch}\n"
+        f"- Available SFX Meme Files: {memes_str}\n"
+        f"- Grid tile timestamps: {cand.get('frame_timestamps', [])}\n\n"
+        f"{EDITOR_FEW_SHOT_EXAMPLES}\n"
+        "SCREENPLAY TO EDIT:\n"
+        f"    {tx_block}\n\n"
+        "STRICT EDITING & COPYWRITING RULES:\n"
+        "1. TARGET 25.0s TO 45.0s CONTINUOUS SINGLE-SCENE ARC (hard floor 20.0s, hard cap 45.0s).\n"
+        "   - Stay strictly inside [window_start, window_end]. NEVER invent timestamps outside this window.\n"
+        "   - Start RIGHT on the setup/hook sentence (cut boring pre-joke walking/looting).\n"
+        "   - End cleanly on a complete sentence 1.5s-3.5s AFTER the payoff reaction.\n"
+        "2. 100% GROUNDED TITLES & HOOKS (ZERO HALLUCINATIONS!):\n"
+        "   - Every claim in `title`, `yt_title`, `hook_caption`, `desc_line`, `comment_hook` MUST reflect\n"
+        "     what ACTUALLY happens in the Screenplay + 3x3 grid.\n"
+        "   - NEVER invent cops, chases, helicopters, glitches, or physics crashes if they did not happen.\n"
+        "   - NEVER start titles/hooks with raw filler ('Whoa', 'Huh', 'Yeah', 'Um', 'Uh', 'Wait', 'So', 'Like', 'Well', 'Okay', 'Alright', 'I mean').\n"
+        "   - NEVER copy the first 4-6 raw spoken words verbatim.\n"
+        "   - `hook_caption`: 4-7 punchy words in Sentence case (<=38 chars).\n"
+        "   - `yt_title`: <=68 chars referencing the actual game (`" + game + "`) if natural.\n"
+        "   - `grounding_quote`: exact short verbatim quote from inside [start_time, end_time].\n"
+        "   - `visual_evidence`: 1 concrete sentence describing what is seen on the 3x3 grid tiles.\n\n"
+        "OUTPUT STRICT JSON ONLY (NO MARKDOWN FENCES):\n"
+        "{\n"
+        f"  \"candidate_id\": \"{cid}\",\n"
+        f"  \"detected_game\": \"{game}\",\n"
+        "  \"title\": \"...\",\n"
+        "  \"yt_title\": \"...\",\n"
+        "  \"youtube_title\": \"...\",\n"
+        "  \"narrative_archetype\": \"OPEN_WORLD_CHAOS_OR_COP_CHASE\",\n"
+        "  \"hook_caption\": \"...\",\n"
+        "  \"desc_line\": \"...\",\n"
+        "  \"short_description\": \"...\",\n"
+        "  \"visual_value_note\": \"...\",\n"
+        "  \"comment_hook\": \"...\",\n"
+        "  \"comment_bait_question\": \"...\",\n"
+        "  \"is_story_spoiler\": false,\n"
+        "  \"is_nsfw_or_unsafe\": false,\n"
+        "  \"grounding_quote\": \"...\",\n"
+        "  \"climax_quote\": \"...\",\n"
+        "  \"reaction_triggers\": [],\n"
+        "  \"memes\": [],\n"
+        "  \"visual_evidence\": \"...\",\n"
+        "  \"start_time\": 101.2,\n"
+        "  \"end_time\": 132.4,\n"
+        "  \"payoff_time\": 124.1,\n"
+        "  \"segments\": [{\"start\": 101.2, \"end\": 132.4, \"role\": \"CONTINUOUS_ARC\"}],\n"
+        "  \"virality_score\": 8.8,\n"
+        "  \"cause_and_effect_setup\": \"...\"\n"
+        "}"
+    )
+    parts = [{"text": prompt}]
+    attached = _attach_candidate_grid(cand, parts)
+    return parts, prompt, attached
+
+
+def run_editor_pass(
+    winners: list,
+    meme_files: list,
+    api_keys: list,
+    mistral_keys: list,
+    streamer_handle: str = "",
+    max_clips: int = 4,
+    workers: int = 2,
+) -> tuple[list, list]:
+    """Pass 2 (Editor): Cut winning 8+ windows into 25-45s grounded EDLs using Flash."""
+    top_winners = list(winners or [])[:max(1, max_clips)]
+    if not top_winners:
+        return [], []
+    eff_workers = max(1, min(3, int(workers or 2)))
+
+    def _edit_one(idx_c):
+        idx, cand = idx_c
+        if idx > 0:
+            time.sleep(min(1.5, 0.45 * (idx % eff_workers)))
+        parts, text_prompt, _ = build_editor_parts(cand, meme_files, streamer_handle=streamer_handle)
+        raw, meta = (None, {"provider": "none"})
+        if api_keys:
+            raw, meta = call_gemini_vision(parts, [cand], api_keys, EDITOR_MODELS, temperature=0.25)
+        if not raw and mistral_keys:
+            raw, meta = call_mistral_fallback(text_prompt, mistral_keys, model="mistral-large-latest")
+        parsed = _parse_json_payload(raw) if raw else None
+        if isinstance(parsed, dict) and isinstance(parsed.get("clips"), list) and parsed["clips"]:
+            parsed = parsed["clips"][0]
+        if isinstance(parsed, dict):
+            parsed.setdefault("candidate_id", cand.get("candidate_id"))
+            parsed.setdefault("detected_game", cand.get("detected_game", ""))
+            if not parsed.get("virality_score") and cand.get("scout_score"):
+                parsed["virality_score"] = cand["scout_score"]
+        return parsed, meta
+
+    with ThreadPoolExecutor(max_workers=eff_workers) as ex:
+        res_list = list(ex.map(_edit_one, enumerate(top_winners)))
+
+    clips_out = []
+    editor_meta = []
+    for parsed, meta in res_list:
+        editor_meta.append(meta)
+        if isinstance(parsed, dict) and (parsed.get("segments") or (parsed.get("start_time") is not None and parsed.get("end_time") is not None)):
+            clips_out.append(parsed)
+    return clips_out, editor_meta
+
+
+def call_gemini_vision(parts_or_prompt, candidates: list, api_keys: list, models: list, temperature: float = 0.25):
     if isinstance(parts_or_prompt, list):
         parts = parts_or_prompt
         attached = sum(1 for p in parts if isinstance(p, dict) and "inline_data" in p)
@@ -524,18 +857,19 @@ def call_gemini_vision(parts_or_prompt, candidates: list, api_keys: list, models
     payload = json.dumps({
         "contents": [{"parts": parts}],
         "generationConfig": {
-            "temperature": 0.25,
+            "temperature": temperature,
             "responseMimeType": "application/json",
         },
     }).encode("utf-8")
 
     last_err = None
     saw_rate_limit = False
-    for attempt in range(2):
+    for attempt in range(3):
         if attempt > 0:
             if not saw_rate_limit:
                 break
-            time.sleep(15.0)
+            time.sleep(min(20.0, 5.0 * attempt))
+        saw_rate_limit = False
         for model in models:
             for key in api_keys:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={key}"
@@ -680,24 +1014,13 @@ def _strip_speaker_prefix(line: str) -> str:
     return s.lstrip("] ").strip()
 
 
-_TOPIC_HOOK_KEYWORDS = (
-    (re.compile(r"\b(?:alligator|gator|croc)\b", re.I), ("Gator Ambush In Vice City", "A Vice City gator ruined everything here", "Leonida gators have zero chill", "Even the wildlife here picks fights mid-chase.", "would you survive a Leonida swamp")),
-    (re.compile(r"\b(?:swat|tactical|raid|skylight|breach)\b", re.I), ("SWAT Breached Mid Stream", "SWAT had zero chill right here", "SWAT dropped through the roof", "Zero warning before three officers crashed straight into the room.", "how do you even escape that breach")),
-    (re.compile(r"\b(?:chopper|helicopter)\b", re.I), ("Mid Air Chopper Collision", "That chopper did not expect this", "That helicopter had no chance", "One bad turn launched the whole chase right into the chopper.", "was that skill or pure physics luck")),
-    (re.compile(r"\b(?:motorcycle|bike|wheelie)\b", re.I), ("Highway Bike Wipeout Live", "That highway wheelie ended instantly", "Motorcycle getaway ended too fast", "One second of flexing on the highway turned into an instant ragdoll.", "instant karma or terrible luck")),
-    (re.compile(r"\b(?:cop|cops|police|5-star|five star|six star|wasted|busted)\b", re.I), ("Five Star Police Box In", "Vice City cops never let up", "GTA 6 cops have zero chill", "Cops boxed every exit the second that siren went off.", "how long are you lasting at five stars")),
-    (re.compile(r"\b(?:npc|security|guard|performer)\b", re.I), ("Unpredictable Vice City NPC", "This NPC woke up choosing chaos", "Leonida NPCs are built different", "Rockstar really gave these NPCs way too much attitude.", "best NPC reaction you've seen yet")),
-    (re.compile(r"\b(?:truck|car|van|ramp|bridge|crash)\b", re.I), ("Insane Highway Bridge Launch", "Nobody expected that bridge launch", "Physics went crazy right here", "One clipped curb launched the whole ride straight off the bridge.", "GTA physics really locked in here")),
-)
-
-
 def _extract_topic_phrase(raw_text: str) -> str:
     """Extract a crisp 2-3 content word phrase from transcript avoiding filler/profanity."""
     stop = {
         "the", "and", "that", "this", "with", "just", "like", "yeah", "okay", "what", "when", "where",
         "they", "them", "there", "their", "have", "from", "about", "right", "here", "really", "actually",
         "going", "gonna", "wanna", "bro", "dude", "guys", "wait", "whoa", "huh", "shit", "fuck", "fucking",
-        "mean", "know", "think", "look", "see", "get", "got", "make", "said", "going", "youre", "dont",
+        "mean", "know", "think", "look", "see", "get", "got", "make", "said", "youre", "dont",
     }
     toks = [w for w in re.findall(r"[A-Za-z][A-Za-z']{2,12}", str(raw_text or "")) if w.lower() not in stop]
     seen = []
@@ -710,116 +1033,60 @@ def _extract_topic_phrase(raw_text: str) -> str:
     return " ".join(seen)
 
 
-def _synthesize_clean_metadata(
-    arch: str,
-    visual_ev: str,
+def _grounded_literal_metadata(
+    visual_ev: str = "",
+    pitch: str = "",
+    detected_game: str = "",
     streamer_handle: str = "",
     idx: int = 1,
-    is_spoiler: bool = False,
     raw_text: str = "",
     used_titles: set | None = None,
 ) -> dict:
-    """Synthesize unique, natural 19yo clip-editor metadata from topic keywords + archetype (ZERO robotic templates)."""
+    """Grounded literal metadata builder (ZERO fake trope templates; only uses pitch/visual/transcript)."""
     creator = str(streamer_handle or "").strip().lstrip("@")
-    short_creator = creator if (creator and creator.lower() not in {"streamer", "unknown"}) else "Bro"
-    vis = str(visual_ev or "").strip()
-    is_generic_vis = (
-        not vis
-        or bool(ROBOTIC_COPY_RE.search(vis))
-        or bool(re.search(r"3x3\s+(?:grid|storyboard)|centered around reaction peak|active webcam reaction|\bt=\d+(?:\.\d+)?s\b", vis, re.I))
+    short_creator = creator if (creator and creator.lower() not in {"streamer", "unknown"}) else "Streamer"
+    game_lbl = str(detected_game or "").strip()
+    if not game_lbl or game_lbl.lower() in {"unknown", "gaming"}:
+        game_lbl = "stream"
+
+    src_line = str(pitch or "").strip() or str(visual_ev or "").strip()
+    is_generic_src = (
+        not src_line
+        or bool(ROBOTIC_COPY_RE.search(src_line))
+        or bool(re.search(r"3x3\s+(?:grid|storyboard)|centered around reaction peak|active webcam reaction|\bt=\d+(?:\.\d+)?s\b", src_line, re.I))
     )
-
-    arch_pools = {
-        "OPEN_WORLD_CHAOS_OR_COP_CHASE": [
-            ("Vice City Chase Went Sideways", f"{short_creator} couldn't shake this wild chase", "This chase got out of control", "Two wrong turns later the entire lobby had sirens on his bumper.", "how long would you survive that chase"),
-            ("Zero Escape From Vice PD", f"{short_creator} walked straight into a trap here", "Nowhere left to run here", "No backup, zero cover, and somehow he still tried to talk his way out.", "did he actually deserve that takedown"),
-            ("Total Chaos On The Highway", f"{short_creator} turned a normal drive into mayhem", "Everything exploded in two seconds", "One risky shortcut triggered absolute mayhem down the block.", "cleanest escape attempt or total throw"),
-        ],
-        "LEONIDA_NPC_ENCOUNTER_OR_ROAST": [
-            ("Vice City NPC Stole The Scene", f"{short_creator} wasn't ready for this wild NPC", "Leonida NPCs have zero filter", "The NPC barely paused before stealing the entire moment live.", "why do these NPCs act like real players"),
-            ("Street Encounter Gone Wrong", f"{short_creator} picked the wrong NPC to test", "He really tested the wrong NPC", "Tried talking slick on the sidewalk and immediately regretted it.", "would you walk away or fight back"),
-            ("Unscripted Street Comedy Live", f"{short_creator} couldn't hold it together here", "This NPC confrontation was unreal", "Zero script, just pure unhinged Vice City sidewalk energy.", "rate that NPC comeback out of 10"),
-        ],
-        "HUBRIS_WAGER_WASTED_KARMA": [
-            ("Confidence Backfired In Two Seconds", f"{short_creator} talked crazy right before chaos hit", "Confidence backfired in two seconds", "Talked bold for half a beat before the game immediately humbled him.", "instant karma or just terrible timing"),
-            ("Biggest Jinx Of The Stream", f"{short_creator} jinxed himself live on stream", "He literally called it right before", "Set himself up with the cleanest jinx of the whole broadcast.", "best jinx of the week or nah"),
-            ("Famous Last Words Live", f"{short_creator} said one thing too many here", "Those famous last words hurt", "You can hear the exact moment his confidence left the room.", "scale of 1-10 how cooked was he"),
-        ],
-        "HOW_TO_TIP_OR_SECRET_DISCOVERY": [
-            ("Hidden Spot Caught Live", f"{short_creator} stumbled onto a wild hidden detail", "Blink and you'd miss this detail", "Almost drove right past a detail most players completely miss.", "did you already know about this spot"),
-            ("Wild Mechanics Test Paid Off", f"{short_creator} tested a sneaky trick live", "This sneaky trick actually worked", "Chat swore it wouldn't work until the timing lined up cleanly.", "actually useful trick or pure luck"),
-            ("Secret Route Saved The Run", f"{short_creator} pulled off an unreal secret line", "Wait that route actually worked", "Found the tightest shortcut under pressure without crashing once.", "who else tries this shortcut next run"),
-        ],
-        "COMEDIC_BANTER_OR_SARCASM": [
-            ("Everyone Lost It At This Line", f"{short_creator} caught everyone off guard live", "He actually said that live", "Zero hesitation before dropping the funniest line of the stream.", "clip of the night or not even close"),
-            ("Deadpan Timing Hit Different", f"{short_creator} delivered the wildest timing here", "That timing hit way too hard", "You couldn't script a better comedic pause if you tried.", "did that joke catch you off guard"),
-            ("Chat Could Not Breathe Here", f"{short_creator} broke the whole call right here", "Everyone lost it at that line", "One offhand remark completely derailed the entire squad mid-run.", "who had the better reaction here"),
-        ],
-        "STORY_CUTSCENE_OR_TWIST_REACTION": [
-            ("Plot Twist Frozen Reaction", f"{short_creator} went dead silent at that twist", "Nobody expected that sudden turn", "Zero warning before that story beat flipped the entire scene.", "did that twist surprise you too"),
-            ("Wild Scene Caught Him Speechless", f"{short_creator} wasn't ready for that story turn", "He went dead silent for real", "Even chat froze for a full second watching that reveal hit.", "best story turn so far or nah"),
-            ("Shocked Silence Live On Stream", f"{short_creator} didn't see that reveal coming", "Everything just changed right there", "All the jokes stopped the millisecond that line dropped on screen.", "rate that reveal 1 to 10"),
-        ],
-    }
-    pool = arch_pools.get(arch, arch_pools["OPEN_WORLD_CHAOS_OR_COP_CHASE"])
-    base_title, base_yt, base_hook, base_desc, base_comment = pool[(max(1, idx) - 1) % len(pool)]
-
-    matched_kw = False
-    if raw_text:
-        for kw_re, (kw_t, kw_yt, kw_h, kw_d, kw_c) in _TOPIC_HOOK_KEYWORDS:
-            if kw_re.search(raw_text):
-                base_title, base_yt, base_hook, base_desc, base_comment = kw_t, kw_yt, kw_h, kw_d, kw_c
-                matched_kw = True
-                break
-
-    if not is_generic_vis and not matched_kw:
-        vis_clean = re.sub(r"[^A-Za-z0-9'\s-]", " ", vis)
-        vis_clean = re.sub(r"\s+", " ", vis_clean).strip()
-        vis_words = [w for w in vis_clean.split() if len(w) <= 14][:7]
-        if len(vis_words) >= 4 and not is_garbage_title_or_hook(" ".join(vis_words)):
-            base_desc = vis.rstrip(".") + "."
-            if len(" ".join(vis_words)) <= 48:
-                base_title = " ".join(w.capitalize() if w.lower() not in _HOOK_SPECIAL_CASE else _HOOK_SPECIAL_CASE[w.lower()] for w in vis_words[:6])
-
     topic_p = _extract_topic_phrase(raw_text)
-    if used_titles is not None and base_title.lower() in used_titles:
-        # Differentiate deterministically with grounded topic words or alternate pool slot so filenames never collide
-        if topic_p and not RAW_INTERJECTION_START_RE.match(topic_p) and (topic_p.lower() + " chaos") not in used_titles:
-            cand_t = f"{topic_p} Moment" if len(topic_p.split()) >= 2 else f"{base_title} ({topic_p})"
-            if cand_t.lower() not in used_titles and not is_garbage_title_or_hook(cand_t, raw_text):
-                base_title = cand_t
-        if base_title.lower() in used_titles:
-            # Cycle across all archetype pools + grounded index labels
-            all_opts = [opt for opts in arch_pools.values() for opt in opts]
-            found_u = False
-            for off in range(len(all_opts)):
-                o_t, o_yt, o_h, o_d, o_c = all_opts[(idx + off) % len(all_opts)]
-                if o_t.lower() not in used_titles:
-                    base_title, base_yt, base_hook, base_desc, base_comment = o_t, o_yt, o_h, o_d, o_c
-                    found_u = True
-                    break
-            if not found_u:
-                suffixes = ("Part Two", "Round Two", "Replay", "Aftermath", "Extended", "Uncut")
-                for sf in suffixes:
-                    t_try = f"{base_title[:44]} {sf}"
-                    if t_try.lower() not in used_titles:
-                        base_title = t_try
-                        break
-                else:
-                    base_title = f"{base_title[:46]} Clip {idx}"
 
+    if not is_generic_src:
+        clean_words = [w for w in re.findall(r"[A-Za-z0-9']+", src_line) if len(w) <= 14][:7]
+        base_title = " ".join(w.capitalize() if w.lower() not in _HOOK_SPECIAL_CASE else _HOOK_SPECIAL_CASE[w.lower()] for w in clean_words[:6])
+        base_desc = src_line.rstrip(".") + "."
+    elif topic_p:
+        base_title = f"{topic_p} Reaction" if len(topic_p.split()) >= 2 else f"{short_creator} {topic_p} Moment"
+        base_desc = f"Live {game_lbl} moment centered on {topic_p.lower()}."
+    else:
+        base_title = f"{short_creator} {game_lbl} Moment {idx}"
+        base_desc = f"Live {game_lbl} moment caught on stream."
+
+    if is_garbage_title_or_hook(base_title, raw_text):
+        base_title = f"{short_creator} {game_lbl} Moment {idx}"
+
+    if used_titles is not None and base_title.lower() in used_titles:
+        base_title = f"{base_title[:48]} ({idx})"
     if used_titles is not None:
         used_titles.add(base_title.lower())
 
-    if is_spoiler and re.search(r"\b(dies|dead|betray|ending|killed)\b", base_hook, re.I):
-        base_hook = "Nobody expected that sudden turn"
+    hook = _guard_and_format_hook(base_title, raw_text, base_title)
+    if is_garbage_title_or_hook(hook, raw_text):
+        hook = f"{short_creator} caught this live"
+    yt_title = f"{short_creator}: {base_title}" if not base_title.lower().startswith(short_creator.lower()) else base_title
 
     return {
         "title": base_title[:58],
-        "youtube_title": base_yt[:68],
-        "hook_caption": _guard_and_format_hook(base_hook, "", base_title),
+        "youtube_title": yt_title[:68],
+        "hook_caption": hook[:38],
         "short_description": base_desc,
-        "comment_bait_question": base_comment,
+        "comment_bait_question": "what would you have done here",
     }
 
 
@@ -829,24 +1096,25 @@ def _repair_bad_titles_with_llm(
     mistral_keys: list,
     streamer_handle: str = "",
 ) -> dict:
-    """Run 1 fast targeted text-only repair prompt for clips whose title/hook failed raw-transcript validation."""
+    """Run 1 fast targeted text-only repair prompt for clips whose title/hook failed validation."""
     if not bad_clips or (not api_keys and not mistral_keys):
         return {}
     items_desc = []
     for item in bad_clips[:6]:
         items_desc.append(
-            f"- candidate_id={item['candidate_id']} | archetype={item['arch']} | streamer={streamer_handle or 'Streamer'}\n"
+            f"- candidate_id={item['candidate_id']} | game={item.get('game') or 'Gaming'} | streamer={streamer_handle or 'Streamer'}\n"
             f"  visual_event={item['visual_ev']}\n"
-            f"  transcript_snippet={item['transcript'][:240]}"
+            f"  transcript_snippet={item['transcript'][:260]}"
         )
     repair_prompt = (
-        "You are a viral YouTube Shorts title/hook editor for a GTA 6 clips channel.\n"
+        "You are a viral YouTube Shorts title/hook editor.\n"
         "Rewrite ONLY the metadata for these clips because their prior titles copied raw Whisper filler.\n"
         "STRICT RULES:\n"
+        "- Base EVERY word strictly on `game`, `visual_event`, and `transcript_snippet`. NEVER invent events.\n"
         "- NEVER start title/yt_title/hook_caption with: Whoa, Huh, Yeah, Um, Uh, Wait, So, Like, Well, Okay, Alright, I mean.\n"
         "- NEVER copy the first 6 spoken words verbatim.\n"
-        "- `hook_caption`: 4-7 punchy words in Sentence case (<=38 chars), e.g. \"Speed wasn't ready for this NPC\", \"GTA 6 cops have zero chill\".\n"
-        "- `yt_title`: natural high-CTR clip title (<=68 chars), e.g. \"IShowSpeed couldn't believe what this GTA 6 NPC just did\".\n"
+        "- `hook_caption`: 4-7 punchy words in Sentence case (<=38 chars).\n"
+        "- `yt_title`: natural high-CTR clip title (<=68 chars) naming the actual game.\n"
         "- `desc_line`: 1 casual deadpan reaction line (NO 'Bro really said' or 'Streamer reflects').\n"
         "- `comment_hook`: 1 short natural Shorts comment prompt.\n\n"
         "CLIPS TO REPAIR:\n" + "\n".join(items_desc) + "\n\n"
@@ -855,7 +1123,7 @@ def _repair_bad_titles_with_llm(
     )
     raw = None
     if api_keys:
-        raw, _ = call_gemini_vision(repair_prompt, [], api_keys[:2], ["gemini-2.5-flash", "gemini-2.5-flash-lite"])
+        raw, _ = call_gemini_vision(repair_prompt, [], api_keys[:2], EDITOR_MODELS[:2] + SCOUT_MODELS[:1])
     if not raw and mistral_keys:
         raw, _ = call_mistral_fallback(repair_prompt, mistral_keys[:1], model="mistral-small-latest")
     if not raw:
@@ -882,7 +1150,7 @@ def _smart_clip_title(hook: str, raw_txt: str, climax_q: str, arch: str, idx: in
         ]
         if len(h_words) >= 3:
             return " ".join(h_words)[:55].strip()
-    return _synthesize_clean_metadata(arch, visual_ev, streamer_handle=streamer_handle, idx=idx)["title"]
+    return _grounded_literal_metadata(visual_ev=visual_ev, streamer_handle=streamer_handle, idx=idx, raw_text=raw_txt)["title"]
 
 
 def _build_short_description(cl: dict, cand_raw_txt: str = "", climax_q: str = "", visual_note: str = "", arch: str = "", streamer_handle: str = "", idx: int = 1) -> str:
@@ -891,7 +1159,13 @@ def _build_short_description(cl: dict, cand_raw_txt: str = "", climax_q: str = "
     is_stale_vis = bool(re.search(r"\bt=\d+(?:\.\d+)?s\b|3x3\s+(?:grid|storyboard)|reaction peak", explicit, re.I))
     if explicit and len(explicit) >= 16 and not ROBOTIC_COPY_RE.search(explicit) and not is_stale_vis:
         return explicit
-    return _synthesize_clean_metadata(arch or str(cl.get("narrative_archetype") or ""), visual_note, streamer_handle=streamer_handle, idx=idx, raw_text=cand_raw_txt)["short_description"]
+    return _grounded_literal_metadata(
+        visual_ev=visual_note,
+        detected_game=str(cl.get("detected_game") or ""),
+        streamer_handle=streamer_handle,
+        idx=idx,
+        raw_text=cand_raw_txt,
+    )["short_description"]
 
 
 def _words_text(words: list, t0: float, t1: float) -> str:
@@ -949,11 +1223,13 @@ def _snap_boundary_with_words(
     payoff_t: float,
     lo_bound: float,
     hi_bound: float,
+    min_dur_floor: float = 20.0,
+    target_max_dur: float = 45.0,
 ) -> tuple[float, float, str, str, str]:
     """
-    Snap [st, en] cleanly to Whisper word/sentence boundaries targeting tight 15s-34s pacing (floor 14.0s, cap 40.0s):
+    Snap [st, en] cleanly to Whisper word/sentence boundaries targeting 25s-45s arcs (floor 20.0s, cap 45.5s):
     - Start on terminal punctuation [.!?] or pause >= 0.42s without leading filler/ellipsis.
-    - End on terminal punctuation [.!?] preserving 1.5s-3.0s aftermath, <= 1.2s trailing silence, zero weak mumble tails.
+    - End on terminal punctuation [.!?] preserving 1.5s-3.5s aftermath, <= 1.2s trailing silence, zero weak mumble tails.
     """
     if not words:
         return round(st, 2), round(en, 2), "", "", ""
@@ -971,9 +1247,9 @@ def _snap_boundary_with_words(
             hi = min(hi, float(last_win_w["end"]) + 0.35)
         st = max(lo, st)
 
-    # Keep tight setup lead only when clip fell below 14.5s floor (never pad punchy 16s-34s clips!)
-    if payoff_t > 0.0 and (en - st) < 14.5:
-        st = max(lo, min(st, payoff_t - 18.0))
+    # Expand backward slightly only if clip fell below min_dur_floor (20.0s)
+    if payoff_t > 0.0 and (en - st) < min_dur_floor:
+        st = max(lo, min(st, payoff_t - max(22.0, min_dur_floor + 2.0)))
 
     # 1. Find clean start candidate near `st`
     clean_starts = []
@@ -997,26 +1273,26 @@ def _snap_boundary_with_words(
         if (ends_term or gap >= 0.42) and not FILLER_OPENERS_RE.match(tok) and not tok.startswith("..."):
             lookahead = " ".join(str(words[k].get("word", "")).strip() for k in range(i, min(len(words), i + 5)))
             ell_pen = 50.0 if ("..." in lookahead or "…" in lookahead) else 0.0
-            span_ok = (hi - ws) >= 14.0 or ws <= lo + 3.0
+            span_ok = (hi - ws) >= min_dur_floor or ws <= lo + 3.0
             if span_ok:
                 clean_starts.append((abs(ws - st) + (0.0 if ends_term else 2.5) + ell_pen, max(lo, max(3.0, ws - 0.08))))
     if clean_starts:
         clean_starts.sort(key=lambda x: x[0])
         st = round(clean_starts[0][1], 2)
 
-    # 2. Ensure payoff aftermath (1.5s - 3.0s after payoff_t), duration 14.0s-37.5s, and strong terminal sentence
-    min_dur_end = st + 14.5
-    pref_end = max(min_dur_end, min(st + 34.0, (payoff_t + 2.5) if payoff_t > st else en))
-    max_target_end = min(hi, st + 37.5)
+    # 2. Ensure payoff aftermath (1.5s - 3.5s after payoff_t), duration 20.0s-45.0s, and strong terminal sentence
+    min_dur_end = st + min_dur_floor
+    pref_end = max(min_dur_end, min(st + target_max_dur - 2.0, (payoff_t + 2.8) if payoff_t > st else en))
+    max_target_end = min(hi, st + target_max_dur)
     min_target_end = min(max_target_end, min_dur_end)
 
     clean_ends = []
-    idx_e = max(0, bisect_left(w_starts, st + 12.0))
+    idx_e = max(0, bisect_left(w_starts, st + max(12.0, min_dur_floor - 3.0)))
     for i in range(idx_e, len(words)):
         we = float(words[i].get("end", words[i].get("start", 0.0)))
         if we > max_target_end:
             break
-        if we < st + 14.0 and max_target_end >= st + 14.5:
+        if we < st + min_dur_floor - 1.0 and max_target_end >= min_dur_end:
             continue
         tok = str(words[i].get("word", "")).strip()
         sent_tail_words = []
@@ -1047,8 +1323,8 @@ def _snap_boundary_with_words(
         if en - last_w_end > 1.2:
             en = round(last_w_end + 0.35, 2)
 
-    if en - st < 14.0 and st - lo > 1.0:
-        need = 14.5 - (en - st)
+    if en - st < min_dur_floor and st - lo > 1.0:
+        need = (min_dur_floor + 0.5) - (en - st)
         new_st_cand = max(lo, st - need)
         if new_st_cand < st - 0.5:
             st = round(new_st_cand, 2)
@@ -1125,15 +1401,8 @@ def deterministic_candidate_fallback(
     max_clips: int | None = None,
     streamer_handle: str = "",
 ) -> dict:
-    """Grounded deterministic single-scene fallback prioritizing non-cutscene GTA 6 chaos & clean synthesized titles."""
+    """Offline `--no-llm` deterministic EDL builder using literal metadata (zero fake trope templates)."""
     sfx = "vine-boom-sound-effect_KT89XIq.mp3" if "vine-boom-sound-effect_KT89XIq.mp3" in meme_files else meme_files[0]
-    arch_pool = [
-        "OPEN_WORLD_CHAOS_OR_COP_CHASE",
-        "LEONIDA_NPC_ENCOUNTER_OR_ROAST",
-        "HUBRIS_WAGER_WASTED_KARMA",
-        "COMEDIC_BANTER_OR_SARCASM",
-        "HOW_TO_TIP_OR_SECRET_DISCOVERY",
-    ]
     w_list = words or []
     w_starts = [float(w.get("start", 0.0)) for w in w_list]
     if max_clips is None:
@@ -1141,17 +1410,17 @@ def deterministic_candidate_fallback(
 
     clips = []
     used_titles: set[str] = set()
-    for idx, c in enumerate(candidates[:max_clips], start=1):
+    for idx, c in enumerate(candidates[:max(1, max_clips)], start=1):
         w0 = float(c.get("window_start", 10.0))
-        w1 = float(c.get("window_end", w0 + 44.0))
+        w1 = float(c.get("window_end", w0 + 150.0))
         tp = float(c.get("peak_time", (w0 + w1) * 0.5))
-        # Tight 16s-32s pacing centered around the peak
-        st = max(w0, round(tp - 22.0, 2))
-        en = min(w1, round(tp + 3.0, 2))
-        if en - st < 16.0:
-            st = max(w0, round(en - 22.0, 2))
-            if en - st < 14.0:
-                en = min(w1, round(st + 20.0, 2))
+        # Target 25s-38s pacing centered around the peak
+        st = max(w0, round(tp - 27.0, 2))
+        en = min(w1, round(tp + 5.0, 2))
+        if en - st < 25.0:
+            st = max(w0, round(en - 30.0, 2))
+            if en - st < 20.0:
+                en = min(w1, round(st + 28.0, 2))
         spoken_seg, pre_ctx, post_ctx = c.get("raw_text") or "", "", ""
         if w_list:
             st, en, spoken_seg, pre_ctx, post_ctx = _snap_boundary_with_words(st, en, w_list, w_starts, tp, w0, w1)
@@ -1159,23 +1428,23 @@ def deterministic_candidate_fallback(
 
         lines = c.get("transcript_lines") or []
         raw_txt = spoken_seg or (c.get("raw_text") or "")
-        has_npc = any("[NPC_OR_OTHER_VOICE]" in ln for ln in lines)
-        used = {cl["narrative_archetype"] for cl in clips}
-        if c.get("chat_question_cluster") and "HOW_TO_TIP_OR_SECRET_DISCOVERY" not in used:
-            arch = "HOW_TO_TIP_OR_SECRET_DISCOVERY"
-        elif has_npc and "LEONIDA_NPC_ENCOUNTER_OR_ROAST" not in used:
-            arch = "LEONIDA_NPC_ENCOUNTER_OR_ROAST"
-        else:
-            avail = [a for a in arch_pool if a not in used]
-            arch = avail[0] if avail else arch_pool[(idx - 1) % len(arch_pool)]
+        arch = "OPEN_WORLD_CHAOS_OR_COP_CHASE"
         climax_q = ""
         for ln in reversed(lines):
             stripped = _strip_speaker_prefix(ln)
             if stripped and len(stripped.split()) >= 3 and not WEAK_TAIL_FILLER_RE.match(stripped):
                 climax_q = stripped[:70]
                 break
-        vis_ev = ""
-        synth = _synthesize_clean_metadata(arch, vis_ev, streamer_handle=streamer_handle, idx=idx, is_spoiler=False, raw_text=raw_txt, used_titles=used_titles)
+        vis_ev = str(c.get("scout_pitch") or "").strip()
+        synth = _grounded_literal_metadata(
+            visual_ev=vis_ev,
+            pitch=vis_ev,
+            detected_game=str(c.get("detected_game") or ""),
+            streamer_handle=streamer_handle,
+            idx=idx,
+            raw_text=raw_txt,
+            used_titles=used_titles,
+        )
         clean_segs = [{
             "start": round(st, 2),
             "end": round(en, 2),
@@ -1189,6 +1458,7 @@ def deterministic_candidate_fallback(
         clips.append({
             "clip_number": idx,
             "candidate_id": c.get("candidate_id", f"cand_{idx}"),
+            "detected_game": str(c.get("detected_game") or ""),
             "title": synth["title"],
             "yt_title": synth["youtube_title"],
             "youtube_title": synth["youtube_title"],
@@ -1223,6 +1493,28 @@ def deterministic_candidate_fallback(
     return {"clips": clips}
 
 
+def _snap_end_below_cap(seg: dict, max_end: float, words: list, min_seg_dur: float = 16.0) -> None:
+    """Trim seg['end'] down to <= max_end on a clean sentence boundary [.!?] instead of chopping mid-word."""
+    seg_st = float(seg["start"])
+    if not words:
+        seg["end"] = round(max(seg_st + min_seg_dur, max_end), 2)
+        return
+    clean_cands = []
+    for w in words:
+        we = float(w.get("end", w.get("start", 0.0)))
+        if we < seg_st + min_seg_dur or we > max_end:
+            continue
+        tok = str(w.get("word", "")).strip()
+        if re.search(r"(?<!\.)[.!?][\"'\)]*$", tok) and "..." not in tok and "…" not in tok:
+            clean_cands.append(we)
+    if clean_cands:
+        seg["end"] = round(min(max_end, clean_cands[-1] + 0.25), 2)
+    else:
+        # Fall back to latest word boundary <= max_end so we never slice inside a word
+        word_ends = [float(w.get("end", 0.0)) for w in words if seg_st + min_seg_dur <= float(w.get("end", 0.0)) <= max_end]
+        seg["end"] = round(word_ends[-1] + 0.15, 2) if word_ends else round(max_end, 2)
+
+
 def normalize_director_clips(
     parsed: dict,
     candidates: list,
@@ -1233,26 +1525,26 @@ def normalize_director_clips(
     api_keys: list | None = None,
     mistral_keys: list | None = None,
     min_clips: int | None = None,
+    min_dur_floor: float = 20.0,
+    max_dur_cap: float = 45.0,
 ) -> dict:
-    """Enforce single-scene window bounds, tight 14s-38s pacing, crowd/cutscene scoring, lazy-LLM candidate top-up, and non-filler titles."""
+    """Enforce single-scene bounds, 25s-45s sentence-snapped pacing (20s floor), quality-over-quantity (NO forced top-ups), and grounded metadata."""
     cand_map = {c.get("candidate_id"): c for c in candidates}
     meme_set = set(meme_files)
     default_sfx = "vine-boom-sound-effect_KT89XIq.mp3" if "vine-boom-sound-effect_KT89XIq.mp3" in meme_set else meme_files[0]
     w_list = words or []
     w_starts = [float(w.get("start", 0.0)) for w in w_list]
-    def_min, def_max = _target_clip_range(candidates)
-    if min_clips is None:
-        min_clips = def_min
+    _, def_max = _target_clip_range(candidates)
     if max_clips is None:
         max_clips = def_max
 
     raw_clips = parsed.get("clips") if isinstance(parsed, dict) else []
     if not isinstance(raw_clips, list) or not raw_clips:
-        return deterministic_candidate_fallback(candidates, meme_files, words=w_list, max_clips=max_clips, streamer_handle=streamer_handle)
+        return {"clips": []}
 
     valid_clips = []
     used_titles: set[str] = set()
-    for idx, cl in enumerate(raw_clips[:max(10, max_clips + 2)], start=1):
+    for idx, cl in enumerate(raw_clips[:max(6, max_clips + 2)], start=1):
         if not isinstance(cl, dict) or cl.get("is_nsfw_or_unsafe") is True:
             continue
         cid = cl.get("candidate_id") or f"cand_{idx}"
@@ -1262,23 +1554,23 @@ def normalize_director_clips(
             cand = min(candidates, key=lambda x: abs(float(x.get("peak_time", 0.0)) - st_guess))
 
         w0 = float((cand or {}).get("window_start", 3.0))
-        w1 = float((cand or {}).get("window_end", w0 + 44.0))
+        w1 = float((cand or {}).get("window_end", w0 + 150.0))
         payoff_t = float(cl.get("payoff_time") or (cand or {}).get("peak_time", w1 - 3.0))
         segs = [s for s in (cl.get("segments") or []) if isinstance(s, dict)]
         if not segs:
             st = float(cl.get("start_time") or w0)
-            en = float(cl.get("end_time") or min(w1, st + 26.0))
+            en = float(cl.get("end_time") or min(w1, st + 32.0))
             segs = [{"start": st, "end": en, "role": "CONTINUOUS_ARC"}]
 
         clean_segs = []
         for s in segs[:2]:
             s0 = max(max(3.0, w0 - 3.0), float(s.get("start", w0)))
-            s1 = min(w1 + 3.0, float(s.get("end", s0 + 24.0)))
+            s1 = min(w1 + 3.0, float(s.get("end", s0 + 32.0)))
             if s1 - s0 >= 3.0:
                 clean_segs.append({"start": round(s0, 2), "end": round(s1, 2), "role": s.get("role") or "CONTINUOUS_ARC"})
         if not clean_segs:
             s0 = round(max(3.0, w0), 2)
-            s1 = round(min(w1, s0 + 26.0), 2)
+            s1 = round(min(w1, s0 + 32.0), 2)
             clean_segs = [{"start": s0, "end": s1, "role": "CONTINUOUS_ARC"}]
 
         if len(clean_segs) == 2 and (clean_segs[1]["start"] - clean_segs[0]["end"]) < 4.0:
@@ -1291,17 +1583,20 @@ def normalize_director_clips(
         pre_ctx, post_ctx = "", ""
         if w_list and len(clean_segs) == 1:
             ns0, ns1, sp_txt, pre_ctx, post_ctx = _snap_boundary_with_words(
-                clean_segs[0]["start"], clean_segs[0]["end"], w_list, w_starts, payoff_t, w0, w1
+                clean_segs[0]["start"], clean_segs[0]["end"], w_list, w_starts, payoff_t, w0, w1,
+                min_dur_floor=min_dur_floor, target_max_dur=max_dur_cap,
             )
             clean_segs[0]["start"], clean_segs[0]["end"] = ns0, ns1
             clean_segs[0]["spoken_text"] = sp_txt or (cand or {}).get("raw_text", "")
         else:
             if w_list and len(clean_segs) == 2:
                 s0_a, _, _, pre_ctx, _ = _snap_boundary_with_words(
-                    clean_segs[0]["start"], clean_segs[0]["end"], w_list, w_starts, clean_segs[0]["end"], w0, clean_segs[0]["end"]
+                    clean_segs[0]["start"], clean_segs[0]["end"], w_list, w_starts, clean_segs[0]["end"], w0, clean_segs[0]["end"],
+                    min_dur_floor=min_dur_floor, target_max_dur=max_dur_cap,
                 )
                 _, s1_b, _, _, post_ctx = _snap_boundary_with_words(
-                    clean_segs[1]["start"], clean_segs[1]["end"], w_list, w_starts, payoff_t, clean_segs[1]["start"], w1
+                    clean_segs[1]["start"], clean_segs[1]["end"], w_list, w_starts, payoff_t, clean_segs[1]["start"], w1,
+                    min_dur_floor=min_dur_floor, target_max_dur=max_dur_cap,
                 )
                 if clean_segs[0]["end"] - s0_a >= 4.0:
                     clean_segs[0]["start"] = s0_a
@@ -1315,31 +1610,43 @@ def normalize_director_clips(
             cs["signal_tags_in_window"] = list((cand or {}).get("signal_tags") or [])
 
         arch_val = str(cl.get("narrative_archetype") or "OPEN_WORLD_CHAOS_OR_COP_CHASE")
+        det_game = str(cl.get("detected_game") or (cand or {}).get("detected_game") or "").strip()
         assembled = " ".join(cs.get("spoken_text") or "" for cs in clean_segs).strip() or (cand or {}).get("raw_text", "")
-        vis_ev = str(cl.get("visual_evidence") or cl.get("visual_event_description") or f"Live gameplay moment at t={payoff_t:.1f}s.").strip()
+        vis_ev = str(cl.get("visual_evidence") or cl.get("visual_event_description") or "").strip()
+        pitch = str((cand or {}).get("scout_pitch") or "").strip()
         is_spoiler = bool(cl.get("is_story_spoiler", False) or arch_val == "STORY_CUTSCENE_OR_TWIST_REACTION")
 
-        # Penalize STORY_CUTSCENE_OR_TWIST_REACTION clips where streamer is silent >40% of the window
-        _vscore = float(cl.get("virality_score") or (cand or {}).get("est_virality_10") or 8.2)
+        _vscore = float(cl.get("virality_score") or (cand or {}).get("scout_score") or (cand or {}).get("est_virality_10") or 8.2)
         sil_ratio = float((cand or {}).get("streamer_silence_ratio") or 0.0)
-        if arch_val == "STORY_CUTSCENE_OR_TWIST_REACTION" and sil_ratio > 0.40:
+        if arch_val == "STORY_CUTSCENE_OR_TWIST_REACTION" and sil_ratio > 0.55:
             _vscore = round(_vscore - 1.5, 2)
         if _vscore < 6.8:
             continue
 
-        # Hard 14.0s floor & 38.0s max duration cap (ZERO 38s+ filler bloat!)
+        # Sentence-aware duration cap (never chop mid-sentence!) and hard 20s minimum floor
         tot_clip_dur = round(sum(cs["end"] - cs["start"] for cs in clean_segs), 2)
-        if tot_clip_dur > 38.0 and clean_segs:
-            excess = tot_clip_dur - 38.0
-            if (clean_segs[-1]["end"] - clean_segs[-1]["start"]) - excess >= 4.0:
-                clean_segs[-1]["end"] = round(clean_segs[-1]["end"] - excess, 2)
-                clean_segs[-1]["duration"] = round(clean_segs[-1]["end"] - clean_segs[-1]["start"], 2)
-                clean_segs[-1]["spoken_text"] = _words_text(w_list, clean_segs[-1]["start"], clean_segs[-1]["end"]) if w_list else clean_segs[-1].get("spoken_text", "")
+        if tot_clip_dur > max_dur_cap and clean_segs:
+            excess = tot_clip_dur - max_dur_cap
+            last_cs = clean_segs[-1]
+            if (last_cs["end"] - last_cs["start"]) - excess >= 6.0:
+                _snap_end_below_cap(last_cs, last_cs["end"] - excess, w_list, min_seg_dur=6.0)
+                last_cs["duration"] = round(last_cs["end"] - last_cs["start"], 2)
+                if w_list:
+                    last_cs["spoken_text"] = _words_text(w_list, last_cs["start"], last_cs["end"])
+                assembled = " ".join(cs.get("spoken_text") or "" for cs in clean_segs).strip() or assembled
                 tot_clip_dur = round(sum(cs["end"] - cs["start"] for cs in clean_segs), 2)
-        if tot_clip_dur < 14.0:
+        if tot_clip_dur < min_dur_floor:
             continue
 
-        synth = _synthesize_clean_metadata(arch_val, vis_ev, streamer_handle=streamer_handle, idx=idx, is_spoiler=is_spoiler, raw_text=assembled, used_titles=used_titles)
+        lit = _grounded_literal_metadata(
+            visual_ev=vis_ev,
+            pitch=pitch,
+            detected_game=det_game,
+            streamer_handle=streamer_handle,
+            idx=idx,
+            raw_text=assembled,
+            used_titles=used_titles,
+        )
         raw_title = _strip_unspoken_clickbait(str(cl.get("title") or "").strip(), assembled)
         raw_hook = str(cl.get("hook_caption") or "").strip()
         raw_yt = _strip_unspoken_clickbait(str(cl.get("youtube_title") or cl.get("yt_title") or "").strip(), assembled)[:68]
@@ -1350,13 +1657,13 @@ def normalize_director_clips(
             or (bool(raw_yt) and is_garbage_title_or_hook(raw_yt, assembled))
         )
 
-        hook = synth["hook_caption"] if is_garbage_title_or_hook(raw_hook, assembled) else _guard_and_format_hook(raw_hook, assembled, raw_title or synth["title"])
+        hook = lit["hook_caption"] if is_garbage_title_or_hook(raw_hook, assembled) else _guard_and_format_hook(raw_hook, assembled, raw_title or lit["title"])
         if is_garbage_title_or_hook(hook, assembled):
-            hook = synth["hook_caption"]
+            hook = lit["hook_caption"]
         if is_garbage_title_or_hook(raw_title, assembled) or raw_title.lower() in used_titles:
-            raw_title = synth["title"]
+            raw_title = lit["title"]
         used_titles.add(raw_title.lower())
-        _yt_title = raw_yt if (raw_yt and not is_garbage_title_or_hook(raw_yt, assembled)) else synth["youtube_title"]
+        _yt_title = raw_yt if (raw_yt and not is_garbage_title_or_hook(raw_yt, assembled)) else lit["youtube_title"]
 
         memes_out = []
         raw_memes = cl.get("memes")
@@ -1374,20 +1681,29 @@ def normalize_director_clips(
 
         cause_setup = str(cl.get("cause_and_effect_setup") or "").strip()
         if len(cause_setup) < 16 or ROBOTIC_COPY_RE.search(cause_setup):
-            cause_setup = synth["short_description"]
+            cause_setup = lit["short_description"]
 
         visual_note = str(cl.get("visual_value_note") or "").strip()
         if not visual_note or "Watch for the peak moment mid-clip" in visual_note:
-            visual_note = vis_ev or "Watch the live streamer reaction unfold here."
-        short_desc = _build_short_description(cl, assembled, str(cl.get("climax_quote") or ""), vis_ev, arch=arch_val, streamer_handle=streamer_handle, idx=idx)
+            visual_note = vis_ev or pitch or "Watch the live streamer reaction unfold here."
+        short_desc = _build_short_description(
+            {**cl, "detected_game": det_game},
+            assembled,
+            str(cl.get("climax_quote") or ""),
+            vis_ev or pitch,
+            arch=arch_val,
+            streamer_handle=streamer_handle,
+            idx=idx,
+        )
 
         _raw_comment = str(cl.get("comment_hook") or cl.get("comment_bait_question") or "").strip()
         if not _raw_comment or ROBOTIC_COPY_RE.search(_raw_comment) or re.match(r"^(would you have survived this|what would you have done here|what's the worst|bro really said)\??", _raw_comment, re.I):
-            _raw_comment = synth["comment_bait_question"]
+            _raw_comment = lit["comment_bait_question"]
 
         valid_clips.append({
             "clip_number": len(valid_clips) + 1,
             "candidate_id": cid,
+            "detected_game": det_game,
             "title": raw_title[:60],
             "yt_title": _yt_title[:68],
             "youtube_title": _yt_title[:68],
@@ -1424,9 +1740,15 @@ def normalize_director_clips(
         if len(valid_clips) >= max_clips:
             break
 
-    # 1 fast targeted repair prompt for any clip whose LLM title/hook failed validation
+    # 1 targeted grounded repair prompt for any clip whose LLM title/hook failed validation
     to_repair = [
-        {"candidate_id": c["candidate_id"], "arch": c["narrative_archetype"], "visual_ev": c["visual_event_description"], "transcript": c["assembled_spoken_script"]}
+        {
+            "candidate_id": c["candidate_id"],
+            "game": c.get("detected_game") or "Gaming",
+            "arch": c["narrative_archetype"],
+            "visual_ev": c["visual_event_description"],
+            "transcript": c["assembled_spoken_script"],
+        }
         for c in valid_clips if c.get("_needs_title_repair")
     ]
     if to_repair and (api_keys or mistral_keys):
@@ -1454,59 +1776,18 @@ def normalize_director_clips(
     for c in valid_clips:
         c.pop("_needs_title_repair", None)
 
-    # Top up lazy-LLM runs (e.g. Gemini emitting only 3-4 clips on a 50-min chunk) from isolated remaining peak candidates
-    if valid_clips and min_clips and len(valid_clips) < min_clips and candidates:
-        used_cids = {c.get("candidate_id") for c in valid_clips}
-        spare_cands = []
-        for cand in candidates:
-            if cand.get("candidate_id") in used_cids:
-                continue
-            c_peak = float(cand.get("peak_time") or (float(cand.get("window_start", 0.0)) + float(cand.get("window_end", 0.0))) * 0.5)
-            c_w0, c_w1 = float(cand.get("window_start", 0.0)), float(cand.get("window_end", 0.0))
-            overlaps_existing = any(
-                abs(c_peak - float(vc.get("payoff_time", 0.0))) < 45.0
-                or min(c_w1, float(vc.get("end_time", 0.0))) - max(c_w0, float(vc.get("start_time", 0.0))) > 2.0
-                for vc in valid_clips
-            )
-            if not overlaps_existing and float(cand.get("est_virality_10", 7.0)) >= 6.5:
-                spare_cands.append(cand)
-        if spare_cands:
-            fb_extras = deterministic_candidate_fallback(
-                spare_cands, meme_files, words=w_list, max_clips=(min_clips - len(valid_clips)), streamer_handle=streamer_handle
-            ).get("clips") or []
-            for ex in fb_extras:
-                if ex.get("title", "").lower() in used_titles:
-                    ex_synth = _synthesize_clean_metadata(
-                        ex.get("narrative_archetype", "OPEN_WORLD_CHAOS_OR_COP_CHASE"),
-                        "",
-                        streamer_handle=streamer_handle,
-                        idx=len(valid_clips) + 1,
-                        raw_text=ex.get("assembled_spoken_script", ""),
-                        used_titles=used_titles,
-                    )
-                    ex["title"] = ex_synth["title"]
-                    ex["yt_title"] = ex_synth["youtube_title"]
-                    ex["youtube_title"] = ex_synth["youtube_title"]
-                    ex["hook_caption"] = ex_synth["hook_caption"]
-                    ex["viral_caption"] = ex_synth["hook_caption"]
-                else:
-                    used_titles.add(ex.get("title", "").lower())
-                ex["clip_number"] = len(valid_clips) + 1
-                valid_clips.append(ex)
-                if len(valid_clips) >= min_clips:
-                    break
-
-    return {"clips": valid_clips} if valid_clips else deterministic_candidate_fallback(candidates, meme_files, words=w_list, max_clips=max_clips, streamer_handle=streamer_handle)
+    return {"clips": valid_clips}
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Run Multimodal Vision Director on GTA 6 3x3 candidate storyboards.")
+    parser = argparse.ArgumentParser(description="Run Map-Reduce Scout -> Editor Vision Director on 2.5m Screenplay windows.")
     parser.add_argument("--candidates", default="/files/temp/gta6_candidates.json")
     parser.add_argument("--summary", default="/files/temp/global_summary.json")
     parser.add_argument("--transcript", default="")
     parser.add_argument("--out", default="/files/temp/gta6_vision_director_out.json")
     parser.add_argument("--meme-dir", default="/files/memes")
-    parser.add_argument("--no-llm", action="store_true", help="Skip external LLM call and run deterministic storyboard EDL fallback")
+    parser.add_argument("--workers", type=int, default=2, help="Parallel API workers (capped 1..3 for free-tier RPM safety)")
+    parser.add_argument("--no-llm", action="store_true", help="Skip external LLM calls and run offline deterministic EDL builder")
     args = parser.parse_args()
 
     cand_doc = _load_json(args.candidates) or {}
@@ -1522,55 +1803,58 @@ def main():
 
     if not candidates:
         out_payload = {"clips": [], "meta": {"error": "no_candidates"}}
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
         with open(args.out, "w", encoding="utf-8") as f:
             json.dump(out_payload, f, indent=2)
         print(json.dumps({"text": json.dumps(out_payload), "meta": out_payload["meta"]}))
         return
 
-    meta = {"provider": "deterministic_fallback", "grids_attached": 0, "min_clips": min_clips, "max_clips": max_clips}
     streamer_handle = _extract_streamer_handle(cand_doc, summary_doc)
-    api_keys = []
-    m_keys = []
-    parsed = None
-    if not args.no_llm:
+    meta = {
+        "mode": "map_reduce_scout_editor",
+        "min_clips": min_clips,
+        "max_clips": max_clips,
+        "candidates_in": len(candidates),
+    }
+
+    if args.no_llm:
+        meta["provider"] = "offline_deterministic_no_llm"
+        normalized = deterministic_candidate_fallback(
+            candidates, meme_files, words=words, max_clips=max_clips, streamer_handle=streamer_handle
+        )
+    else:
         api_keys = collect_gemini_keys()
         m_keys = collect_mistral_keys()
-        prompt_text = build_prompt_text(summary_doc, candidates, meme_files, min_clips=min_clips, max_clips=max_clips, streamer_handle=streamer_handle)
-        interleaved_parts, _ = _interleave_vision_parts(summary_doc, candidates, meme_files, min_clips=min_clips, max_clips=max_clips, streamer_handle=streamer_handle)
-        raw_txt = None
-        if api_keys:
-            raw_txt, meta = call_gemini_vision(interleaved_parts, candidates, api_keys, DEFAULT_MODELS)
-        if not raw_txt and m_keys:
-            raw_txt, meta = call_mistral_fallback(prompt_text, m_keys, model="mistral-large-latest")
-        if raw_txt:
-            cleaned = raw_txt.replace("```json", "").replace("```", "").strip()
-            parsed = None
-            try:
-                parsed = json.loads(cleaned)
-            except Exception:
-                m_obj = re.search(r"\{[\s\S]*\}", cleaned)
-                m_arr = re.search(r"\[[\s\S]*\]", cleaned)
-                cand_str = (m_arr.group(0) if (cleaned.startswith("[") and m_arr) else (m_obj.group(0) if m_obj else (m_arr.group(0) if m_arr else cleaned)))
-                try:
-                    parsed = json.loads(cand_str)
-                except Exception:
-                    parsed = None
-            if isinstance(parsed, list):
-                parsed = {"clips": parsed}
+        eff_workers = max(1, min(3, int(args.workers or 2)))
 
-    has_llm_clips = bool(isinstance(parsed, dict) and isinstance(parsed.get("clips"), list) and len(parsed["clips"]) > 0)
-    normalized = (
-        normalize_director_clips(
-            parsed, candidates, meme_files, words=words, max_clips=max_clips,
-            streamer_handle=streamer_handle, api_keys=api_keys, mistral_keys=m_keys,
+        # Pass 1: Scout (Flash-Lite, parallel rate-limit safe) -> strict 8+ ACTIVE_GAMEPLAY gate
+        winners, scout_audit = run_scout_pass(
+            candidates, summary_doc, api_keys, m_keys, streamer_handle=streamer_handle, workers=eff_workers
         )
-        if has_llm_clips
-        else deterministic_candidate_fallback(candidates, meme_files, words=words, max_clips=max_clips, streamer_handle=streamer_handle)
-    )
-    if not has_llm_clips:
-        meta["fallback_used"] = True
-        if meta.get("provider") == "gemini_vision":
-            meta["provider"] = "deterministic_fallback_after_vision_0_clips"
+        meta["scout_passed"] = len(winners)
+        meta["scout_audit"] = scout_audit
+
+        if not winners:
+            meta["provider"] = "scout_rejected_all"
+            normalized = {"clips": []}
+        else:
+            # Pass 2: Editor (full Flash, few-shot) -> ONLY top 8+ winners
+            raw_editor_clips, editor_meta = run_editor_pass(
+                winners, meme_files, api_keys, m_keys,
+                streamer_handle=streamer_handle, max_clips=max_clips, workers=eff_workers,
+            )
+            meta["editor_meta"] = editor_meta
+            meta["provider"] = next((em.get("provider") for em in editor_meta if em.get("provider") not in (None, "none")), "none")
+            normalized = normalize_director_clips(
+                {"clips": raw_editor_clips},
+                winners,
+                meme_files,
+                words=words,
+                max_clips=max_clips,
+                streamer_handle=streamer_handle,
+                api_keys=api_keys,
+                mistral_keys=m_keys,
+            )
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     with open(args.out, "w", encoding="utf-8") as f:

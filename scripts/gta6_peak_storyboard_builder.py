@@ -233,10 +233,28 @@ def extract_1s_audio_features(audio_path: str, audio_energy_doc: dict, duration_
     std_zv = max(0.01, float(np.std(zvars)) if len(zvars) else 0.02)
 
     out_bins = {}
-    for sec, v in bins.items():
+    sorted_secs = sorted(bins.keys())
+    # 60-second rolling baseline (window +-30s) so loud gunfights/music intros don't skew the whole VOD
+    use_rolling = len(sorted_secs) >= 60
+    for idx_s, sec in enumerate(sorted_secs):
+        v = bins[sec]
         z_db = v.get("z_db_pre")
+        global_z = max(0.0, (v["db"] - mean_db) / std_db)
         if z_db is None:
-            z_db = max(0.0, (v["db"] - mean_db) / std_db)
+            if use_rolling:
+                lo_s = sec - 30
+                hi_s = sec + 30
+                win_dbs = [bins[k]["db"] for k in range(lo_s, hi_s + 1) if k in bins and bins[k]["db"] > -75.0]
+                if len(win_dbs) >= 15:
+                    w_arr = np.array(win_dbs, dtype=np.float32)
+                    w_med = float(np.median(w_arr))
+                    w_mad = float(np.median(np.abs(w_arr - w_med))) * 1.4826
+                    w_std = max(2.8, w_mad, float(np.std(w_arr)))
+                    z_db = max(0.0, (v["db"] - w_med) / w_std)
+                else:
+                    z_db = global_z
+            else:
+                z_db = global_z
         z_spec = max(0.0, (v["centroid"] - med_c) / std_c)
         z_pitch = max(0.0, (v["zcr_var"] - med_zv) / std_zv)
         spec_boost = 0.25 * min(3.0, z_spec) + 0.20 * min(3.0, z_pitch)
@@ -244,6 +262,7 @@ def extract_1s_audio_features(audio_path: str, audio_energy_doc: dict, duration_
         out_bins[sec] = {
             "db": round(v["db"], 2),
             "z_db": round(float(z_db), 2),
+            "global_z_db": round(float(global_z), 2),
             "spec_boost": round(float(spec_boost), 2),
             "audio_score": round(float(audio_score), 3),
         }
@@ -252,7 +271,7 @@ def extract_1s_audio_features(audio_path: str, audio_energy_doc: dict, duration_
 
 
 def compute_chat_lag_map(chat_doc: dict, max_sec: int) -> dict:
-    """Compute latency-compensated Z_chat(t + 5.5s over [t+3s, t+8s]), hype tokens, and [CHAT_QUESTION_CLUSTER]."""
+    """Compute latency-compensated Z_chat(t + 5.5s over [t+3s, t+8s]), msg rate, hype tokens, and [CHAT_QUESTION_CLUSTER]."""
     lag_scores = {}
     lag_meta = {}
     if not isinstance(chat_doc, dict):
@@ -263,6 +282,14 @@ def compute_chat_lag_map(chat_doc: dict, max_sec: int) -> dict:
         pt = float(cl.get("peak_time", 0.0))
         z = max(0.0, float(cl.get("z_score", 0.0)))
         msgs = cl.get("sample_messages") or []
+        msg_count = int(cl.get("msg_count") or cl.get("count") or len(msgs) or 0)
+        msg_rate = float(cl.get("msg_rate") or cl.get("msgs_per_sec") or round(msg_count / 5.0, 1))
+        hype_tokens = []
+        for m in msgs:
+            for ht in GTA6_HYPE_RE.findall(str(m)):
+                hu = str(ht).strip().upper()
+                if hu and hu not in hype_tokens:
+                    hype_tokens.append(hu)
         hype_hits = sum(1 for m in msgs if GTA6_HYPE_RE.search(str(m)))
         question_hits = sum(1 for m in msgs if CHAT_QUESTION_RE.search(str(m)))
         is_question_cluster = question_hits >= 2 or (len(msgs) >= 2 and (question_hits / float(len(msgs))) >= 0.4)
@@ -279,7 +306,13 @@ def compute_chat_lag_map(chat_doc: dict, max_sec: int) -> dict:
             val = weighted * kernel
             if val > lag_scores.get(s, 0.0):
                 lag_scores[s] = round(val, 3)
-                lag_meta[s] = {"z": round(z, 2), "msgs": msgs[:2], "question_cluster": is_question_cluster}
+                lag_meta[s] = {
+                    "z": round(z, 2),
+                    "msgs": msgs[:3],
+                    "msg_rate": round(msg_rate, 1),
+                    "hype_tokens": hype_tokens[:4],
+                    "question_cluster": is_question_cluster,
+                }
 
     return {"scores": lag_scores, "meta": lag_meta}
 
@@ -486,6 +519,79 @@ def tag_speaker_roles(sentences: list, audio_info: dict, face_info: dict) -> lis
     return tagged
 
 
+def _compute_speech_rate_map(sentences: list, max_sec: int) -> dict:
+    """Compute per-second WPM and WPM spike Z-score from sentences."""
+    wpm_sec = {}
+    for s in sentences:
+        wc = int(s.get("word_count", 0))
+        if wc <= 0:
+            continue
+        dur = max(0.4, float(s.get("end", 0.0)) - float(s.get("start", 0.0)))
+        wpm = (wc / dur) * 60.0
+        s0 = max(0, int(math.floor(float(s["start"]))))
+        s1 = min(max_sec, int(math.ceil(float(s["end"]))))
+        for sec in range(s0, s1 + 1):
+            wpm_sec[sec] = max(wpm_sec.get(sec, 0.0), wpm)
+    if not wpm_sec:
+        return {"wpm": {}, "z_wpm": {}}
+    vals = sorted(wpm_sec.values())
+    med_wpm = float(vals[len(vals) // 2])
+    std_wpm = max(25.0, float(np.std(np.array(vals, dtype=np.float32))))
+    z_wpm = {sec: round(max(0.0, (w - med_wpm) / std_wpm), 2) for sec, w in wpm_sec.items()}
+    return {"wpm": {k: round(v, 1) for k, v in wpm_sec.items()}, "z_wpm": z_wpm}
+
+
+def _format_screenplay_line(
+    s: dict,
+    raw_bins: dict,
+    chat_scores: dict,
+    chat_meta: dict,
+    hm_raw: dict,
+    face_scores: dict,
+    wpm_map: dict,
+    q_tag: str = "",
+) -> str:
+    """Render an enriched Screenplay transcript line with inline Audio/WPM/Chat/Face/Replay cues."""
+    st = max(0.0, float(s.get("start", 0.0)))
+    en = max(st, float(s.get("end", st)))
+    m, sec_f = divmod(st, 60.0)
+    s0, s1 = int(math.floor(st)), int(math.ceil(en))
+
+    best_zdb = max((float((raw_bins.get(t) or {}).get("z_db", 0.0)) for t in range(s0, s1 + 1)), default=0.0)
+    if best_zdb >= 2.8:
+        aud_tag = f"Audio: SCREAM +{best_zdb:.1f}σ"
+    elif best_zdb >= 1.8:
+        aud_tag = f"Audio: LOUD +{best_zdb:.1f}σ"
+    elif best_zdb >= 1.0:
+        aud_tag = f"Audio: Elevated +{best_zdb:.1f}σ"
+    else:
+        aud_tag = "Audio: Normal"
+
+    best_wpm = max((float(wpm_map.get(t, 0.0)) for t in range(s0, s1 + 1)), default=0.0)
+    wpm_part = f" | WPM: {int(round(best_wpm))}" if best_wpm >= 165.0 else ""
+
+    best_chat_sec = max(range(s0, s1 + 1), key=lambda t: float(chat_scores.get(t, 0.0)), default=s0)
+    best_chat_z = float(chat_scores.get(best_chat_sec, 0.0))
+    cm = chat_meta.get(best_chat_sec) or {}
+    chat_part = ""
+    if best_chat_z >= 1.0:
+        rate = cm.get("msg_rate") or round(max(1.0, best_chat_z * 6.0), 1)
+        toks = cm.get("hype_tokens") or []
+        if not toks and cm.get("msgs"):
+            toks = [str(cm["msgs"][0])[:24]]
+        tok_str = (" " + ", ".join(f'"{t}"' for t in toks[:3])) if toks else ""
+        chat_part = f" | Chat: {rate}/s{tok_str}"
+
+    best_hm = max((float(hm_raw.get(t, 0.0)) for t in range(s0, s1 + 1)), default=0.0)
+    hm_part = f" | Replay: {best_hm:.2f}" if best_hm >= 0.45 else ""
+
+    best_face = max((float(face_scores.get(t, 0.0)) for t in range(s0, s1 + 1)), default=0.0)
+    face_part = " | Face: SHOCK" if best_face >= 1.4 else ""
+
+    role = str(s.get("speaker_tag") or "[STREAMER]")
+    return f"[{int(m):02d}:{sec_f:04.1f} | {role}{q_tag}] ({aud_tag}{wpm_part}{chat_part}{hm_part}{face_part}) \"{s.get('text', '').strip()}\""
+
+
 def extract_top_candidates(
     duration: float,
     sentences: list,
@@ -496,8 +602,10 @@ def extract_top_candidates(
     slice_lo: float = None,
     slice_hi: float = None,
     heatmap_info: dict | None = None,
+    window_lead: float = 65.0,
+    window_tail: float = 85.0,
 ) -> list:
-    """Compute 1s V(t), suppress intro/outro/housekeeping, select Top K isolated peaks & snap windows."""
+    """Compute 5s Heat Map from V(t), suppress housekeeping, and carve 2.5m Screenplay windows (or 3.5m sliding fallback)."""
     max_sec = max(30, int(math.floor(duration)))
     raw_bins = audio_info.get("raw_bins") or {}
     chat_scores = chat_info.get("scores") or {}
@@ -505,13 +613,20 @@ def extract_top_candidates(
     hm_scores = (heatmap_info or {}).get("scores") or {}
     hm_raw = (heatmap_info or {}).get("raw_values") or {}
     face_scores = face_info.get("scores") or {}
+    speech_rates = _compute_speech_rate_map(sentences, max_sec)
+    wpm_map = speech_rates["wpm"]
+    z_wpm_map = speech_rates["z_wpm"]
 
-    # Precompute housekeeping seconds and shock text seconds from Whisper sentences
+    # Precompute housekeeping seconds, active speech seconds, and shock text seconds
     suppressed_secs = set()
     shock_secs = {}
+    speech_secs = set()
     for s in sentences:
         s0, s1 = max(0, int(math.floor(s["start"]))), min(max_sec, int(math.ceil(s["end"])))
         txt = s.get("text", "")
+        if int(s.get("word_count", 0)) >= 1:
+            for sec in range(s0, s1 + 1):
+                speech_secs.add(sec)
         if HOUSEKEEPING_RE.search(txt):
             for sec in range(max(0, s0 - 2), min(max_sec, s1 + 3)):
                 suppressed_secs.add(sec)
@@ -537,37 +652,69 @@ def extract_top_candidates(
         h_sc = float(hm_scores.get(sec, 0.0))
         crowd_sc = max(c_sc, h_sc)
         f_sc = float(face_scores.get(sec, 0.0))
+        wpm_z = float(z_wpm_map.get(sec, 0.0))
         txt_sc = float(shock_secs.get(sec, 0.0))
-        # Smooth peak energy slightly across +-1s so micro-spikes coalesce naturally
-        local_a = max(a_sc, 0.7 * float((raw_bins.get(sec - 1) or {}).get("audio_score", 0.0)), 0.7 * float((raw_bins.get(sec + 1) or {}).get("audio_score", 0.0)))
-        v = 0.42 * local_a + 0.38 * crowd_sc + 0.20 * f_sc + txt_sc
-        # Boost genuine crowd-replayed streamer reactions (heatmap + face/vocal burst) over random explosions
-        if h_sc >= 1.5 and (f_sc >= 0.8 or local_a >= 1.2 or txt_sc > 0.0):
+        has_local_speech = any(t in speech_secs for t in range(max(0, sec - 2), min(max_sec, sec + 3)))
+        vocal_a = a_sc if (has_local_speech or f_sc >= 0.8 or crowd_sc >= 1.0) else (a_sc * 0.25)
+        local_a = max(
+            vocal_a,
+            0.7 * float((raw_bins.get(sec - 1) or {}).get("audio_score", 0.0)) * (1.0 if has_local_speech else 0.25),
+            0.7 * float((raw_bins.get(sec + 1) or {}).get("audio_score", 0.0)) * (1.0 if has_local_speech else 0.25),
+        )
+        v = 0.36 * local_a + 0.38 * crowd_sc + 0.14 * wpm_z + 0.16 * f_sc + txt_sc
+        if h_sc >= 1.5 and (f_sc >= 0.8 or local_a >= 1.2 or txt_sc > 0.0 or wpm_z >= 1.0):
             v += 0.45
         v_curve[sec] = round(v, 4)
 
-    eff_span = max(60.0, hi_bound - lo_bound)
-    min_spacing = 45.0 if eff_span >= 1200.0 else 30.0
-    ranked_secs = sorted(range(intro_guard, max(intro_guard + 1, outro_guard)), key=lambda t: v_curve[t], reverse=True)
+    # Aggregate V(t) into 5-second Heat Buckets
+    bucket_peaks = []
+    for b_start in range(intro_guard, max(intro_guard + 1, outro_guard), 5):
+        b_end = min(outro_guard, b_start + 5)
+        best_sec = max(range(b_start, b_end), key=lambda t: v_curve[t])
+        bucket_peaks.append((best_sec, v_curve[best_sec]))
+    bucket_peaks.sort(key=lambda x: x[1], reverse=True)
+    ranked_secs = [b[0] for b in bucket_peaks]
 
+    eff_span = max(60.0, hi_bound - lo_bound)
+    min_spacing = 90.0 if eff_span >= 1200.0 else 45.0
     dense_tx = len(sentences) >= 6 and sum(int(s.get("word_count", 0)) for s in sentences) >= 60
 
-    # Helper: verify candidate window actually contains substantive speech when sentences exist
+    def _window_speech_stats(w0: float, w1: float) -> tuple[int, float, float]:
+        if not sentences:
+            return 99, 1.0, 1.0
+        win_d = max(1.0, w1 - w0)
+        wc_w = 0
+        tot_sp_sec = 0.0
+        str_sp_sec = 0.0
+        for s in sentences:
+            ov = max(0.0, min(w1, float(s["end"])) - max(w0, float(s["start"])))
+            if ov > 0.0:
+                wc_w += int(s.get("word_count", 0))
+                tot_sp_sec += ov
+                if s.get("speaker_tag", "[STREAMER]") in ("[STREAMER]", "STREAMER"):
+                    str_sp_sec += ov
+        return wc_w, tot_sp_sec / win_d, str_sp_sec / win_d
+
     def _has_window_speech(sec_pt: int, min_wc: int = 12) -> bool:
         if not sentences:
             return True
+        w0 = max(lo_bound, float(sec_pt) - window_lead)
+        w1 = min(hi_bound, float(sec_pt) + window_tail)
+        wc_w, tot_ratio, str_ratio = _window_speech_stats(w0, w1)
+        if dense_tx and tot_ratio < 0.10 and str_ratio < 0.08:
+            return False
         eff_min = min_wc if dense_tx else 1
-        w0 = max(lo_bound, float(sec_pt) - 30.0)
-        w1 = min(hi_bound, float(sec_pt) + 14.0)
-        wc_w = sum(int(s.get("word_count", 0)) for s in sentences if float(s["end"]) >= w0 and float(s["start"]) <= w1)
         return wc_w >= eff_min
 
     selected_peaks = []
-    for spacing_step in (min_spacing, max(25.0, min_spacing * 0.65)):
+    used_sliding_fallback = False
+    for spacing_step in (min_spacing, max(35.0, min_spacing * 0.65)):
         for sec in ranked_secs:
             if len(selected_peaks) >= top_k:
                 break
-            if v_curve[sec] <= 0.0 and len(selected_peaks) > 0:
+            if v_curve[sec] < 0.85 and len(selected_peaks) > 0:
+                continue
+            if v_curve[sec] <= 0.15:
                 continue
             if not _has_window_speech(sec, 12):
                 continue
@@ -577,29 +724,39 @@ def extract_top_candidates(
         if len(selected_peaks) >= top_k:
             break
 
-    # Fallback: prefer sentence anchors when sparse audio/flat V(t)
-    if not selected_peaks:
+    # Step 2 Fallback: 3.5-minute (210s) overlapping sliding windows (35s overlap) when chat/audio are flat
+    if (not selected_peaks or (len(selected_peaks) < 2 and eff_span >= 600.0 and not chat_scores and max(v_curve) < 1.5)) and eff_span >= 180.0:
+        used_sliding_fallback = True
+        slide_len = 210.0
+        slide_step = 175.0
+        cur_t = lo_bound + slide_len * 0.45
+        while cur_t < hi_bound - 20.0 and len(selected_peaks) < top_k:
+            sec_c = int(round(cur_t))
+            if _has_window_speech(sec_c, 12) and all(abs(sec_c - p) >= 120.0 for p in selected_peaks):
+                selected_peaks.append(sec_c)
+            cur_t += slide_step
+    elif not selected_peaks:
         if sentences:
             step_s = max(1, len(sentences) // max(1, top_k))
             for idx_s in range(0, len(sentences), step_s):
                 st_s = int(round(float(sentences[idx_s]["start"])))
                 if intro_guard <= st_s < outro_guard and _has_window_speech(st_s, 10):
-                    if all(abs(st_s - p) >= 25.0 for p in selected_peaks):
+                    if all(abs(st_s - p) >= 45.0 for p in selected_peaks):
                         selected_peaks.append(st_s)
                 if len(selected_peaks) >= top_k:
                     break
-        if not selected_peaks:
-            step = max(20, int((hi_bound - lo_bound - 20.0) // max(1, top_k)))
-            selected_peaks = [min(outro_guard, intro_guard + i * step) for i in range(top_k) if intro_guard + i * step < outro_guard]
 
     sent_starts = [s["start"] for s in sentences] if sentences else []
     candidates = []
-    for idx, t_peak in enumerate(selected_peaks[:top_k], start=1):
-        # Tight 44s candidate window [peak - 30s, peak + 14s] tuned for punchy 15s-34s viral Shorts
-        w_start = max(lo_bound, float(t_peak) - 30.0)
-        w_end = min(hi_bound, float(t_peak) + 14.0)
+    eff_lead = 90.0 if used_sliding_fallback else float(window_lead)
+    eff_tail = 120.0 if used_sliding_fallback else float(window_tail)
 
-        # Snap start/end cleanly to complete Whisper sentences (up to +-4.5s guard)
+    for idx, t_peak in enumerate(selected_peaks[:top_k], start=1):
+        # 2.5-minute Screenplay window [peak - 65s, peak + 85s] (or 3.5-minute sliding fallback)
+        w_start = max(lo_bound, float(t_peak) - eff_lead)
+        w_end = min(hi_bound, float(t_peak) + eff_tail)
+
+        # Snap start/end cleanly to complete Whisper sentences (up to +-6.0s guard)
         if sentences:
             pos_l = bisect.bisect_right(sent_starts, w_start) - 1
             if 0 <= pos_l < len(sentences):
@@ -607,49 +764,42 @@ def extract_top_candidates(
                 prev_s = sentences[pos_l - 1] if pos_l > 0 else None
                 prev_ends_term = bool(prev_s and re.search(r"(?<!\.)[.!?][\"'\)]*$", str(prev_s.get("text") or "").strip()))
                 gap_prev = (float(cand_s["start"]) - float(prev_s["end"])) if prev_s else 1.0
-                if cand_s["end"] > w_start and cand_s["start"] >= max(lo_bound, w_start - 4.5) and (prev_ends_term or gap_prev >= 0.35 or pos_l == 0):
+                if cand_s["end"] > w_start and cand_s["start"] >= max(lo_bound, w_start - 6.0) and (prev_ends_term or gap_prev >= 0.35 or pos_l == 0):
                     w_start = max(lo_bound, float(cand_s["start"]))
                 elif pos_l + 1 < len(sentences) and float(sentences[pos_l + 1]["start"]) < float(t_peak) - 10.0:
                     w_start = max(lo_bound, float(sentences[pos_l + 1]["start"]))
             pos_r = bisect.bisect_left(sent_starts, w_end) - 1
             if 0 <= pos_r < len(sentences):
                 cand_e = sentences[pos_r]
-                if cand_e["start"] < w_end < cand_e["end"] and cand_e["end"] <= min(hi_bound, w_end + 4.5):
+                if cand_e["start"] < w_end < cand_e["end"] and cand_e["end"] <= min(hi_bound, w_end + 6.0):
                     w_end = min(hi_bound, float(cand_e["end"]))
                 elif cand_e["start"] > float(t_peak) + 2.0 and cand_e["end"] <= w_end:
                     w_end = min(hi_bound, float(cand_e["end"]))
 
         win_sents = [s for s in sentences if w_start <= (s["start"] + s["end"]) * 0.5 <= w_end]
-        if win_sents and dense_tx:
-            # Never carry >2.5s leading/trailing dead air inside dense windows
-            first_sp = max(lo_bound, float(win_sents[0]["start"]) - 0.30)
-            last_sp = min(hi_bound, float(win_sents[-1]["end"]) + 0.50)
-            if first_sp - w_start > 2.5:
-                w_start = first_sp
-            if w_end - last_sp > 2.5:
-                w_end = last_sp
-        elif w_end - w_start < 20.0 and (hi_bound - lo_bound) >= 24.0:
-            w_start = max(lo_bound, min(w_start, float(w_end) - 24.0))
-            w_end = min(hi_bound, max(w_end, w_start + 30.0))
-
-        # 0-3s Hook Energy Check: shift w_start forward if first 3s lack speech AND lack vocal/face spike
-        if sentences:
-            h_words = sum(int(s.get("word_count", 0)) for s in win_sents if float(s["end"]) >= w_start and float(s["start"]) <= w_start + 3.0)
-            h_zdb = max((float((raw_bins.get(sec) or {}).get("z_db", 0.0)) for sec in range(int(w_start), int(w_start + 3.0) + 1)), default=0.0)
-            h_zf = max((float(face_scores.get(sec, 0.0)) for sec in range(int(w_start), int(w_start + 3.0) + 1)), default=0.0)
-            if h_words < 2 and h_zdb < 1.5 and h_zf < 1.0:
-                active_early = [s for s in win_sents if float(s["end"]) <= float(t_peak) - 3.0 and int(s.get("word_count", 0)) >= 2]
-                if active_early:
-                    cand_shift = max(w_start, float(active_early[0]["start"]) - 0.25)
-                    if (w_end - cand_shift) >= 16.0:
-                        w_start = cand_shift
+        if win_sents:
+            first_sp = max(lo_bound, float(win_sents[0]["start"]) - 0.50)
+            last_sp = min(hi_bound, float(win_sents[-1]["end"]) + 0.80)
+            if dense_tx:
+                if first_sp - w_start > 5.0:
+                    w_start = first_sp
+                if w_end - last_sp > 5.0:
+                    w_end = last_sp
+            elif (last_sp - first_sp) >= 24.0:
+                if first_sp - w_start > 8.0:
+                    w_start = first_sp
+                if w_end - last_sp > 8.0:
+                    w_end = last_sp
 
         win_sents = [s for s in sentences if w_start <= (s["start"] + s["end"]) * 0.5 <= w_end]
-        if dense_tx and sum(int(s.get("word_count", 0)) for s in win_sents) < 10:
+        wc_w, total_speech_ratio, streamer_speech_ratio = _window_speech_stats(w_start, w_end)
+        # ~10% Speech Floor: kills dead-silent loading screens / music montages while keeping NPC-roast clips!
+        if dense_tx and (wc_w < 10 or (total_speech_ratio < 0.10 and streamer_speech_ratio < 0.08)):
             continue
         cm = chat_meta.get(t_peak) or {}
         q_cluster = bool(cm.get("question_cluster", False))
         lines = []
+        screenplay_lines = []
         win_tags = []
         rb = raw_bins.get(t_peak) or {}
         peak_z_db = float(rb.get("z_db", 0.0))
@@ -657,7 +807,6 @@ def extract_top_candidates(
         peak_z_hm = float(hm_scores.get(t_peak, 0.0))
         peak_hm_val = float(hm_raw.get(t_peak, 0.0))
         if peak_z_hm <= 0.0 and hm_scores:
-            # Check +-6s neighborhood around peak for heatmap bucket
             for hs in range(max(0, int(t_peak) - 6), min(max_sec, int(t_peak) + 6) + 1):
                 if float(hm_scores.get(hs, 0.0)) > peak_z_hm:
                     peak_z_hm = float(hm_scores.get(hs, 0.0))
@@ -666,8 +815,8 @@ def extract_top_candidates(
 
         # Sustained Multi-Beat Arc check: >=2 distinct beats >=5s apart inside escalation span
         beat_secs = []
-        b_lo = max(3, int(t_peak) - 28)
-        b_hi = min(max_sec, int(t_peak) + 8)
+        b_lo = max(3, int(w_start))
+        b_hi = min(max_sec, int(w_end))
         for bs in range(b_lo, b_hi + 1):
             rb_b = raw_bins.get(bs) or {}
             b_hit = (
@@ -679,10 +828,6 @@ def extract_top_candidates(
             )
             if b_hit and (not beat_secs or (bs - beat_secs[-1]) >= 5):
                 beat_secs.append(bs)
-        if len(beat_secs) < 2 and len(win_sents) >= 3:
-            early_sents = [s for s in win_sents if float(s["end"]) < float(t_peak) - 4.0 and int(s.get("word_count", 0)) >= 4]
-            if early_sents and (beat_secs or any(SHOCK_SPEECH_RE.search(s.get("text", "")) for s in win_sents)):
-                beat_secs.insert(0, int(early_sents[0]["start"]))
 
         if peak_z_db >= 2.8:
             win_tags.append(f"[SCREAM:Z={peak_z_db:.1f}]")
@@ -698,16 +843,20 @@ def extract_top_candidates(
         word_sum = sum(int(s.get("word_count", 0)) for s in win_sents)
         win_dur_s = max(1.0, w_end - w_start)
         wpm_val = word_sum / (win_dur_s / 60.0)
-        if wpm_val >= 145.0:
-            win_tags.append(f"[WPM_SPIKE:{int(round(wpm_val))}wpm]")
+        peak_wpm_local = max((float(wpm_map.get(t, 0.0)) for t in range(max(0, int(t_peak) - 4), min(max_sec, int(t_peak) + 4) + 1)), default=0.0)
+        if max(wpm_val, peak_wpm_local) >= 155.0:
+            win_tags.append(f"[WPM_SPIKE:{int(round(max(wpm_val, peak_wpm_local)))}wpm]")
         shock_hits = sum(1 for s in win_sents if SHOCK_SPEECH_RE.search(str(s.get("text") or "")))
-        if (shock_hits >= 2 or (shock_hits >= 1 and (peak_z_db >= 1.4 or wpm_val >= 165.0))) and not any("dB_PEAK" in t or "SCREAM" in t for t in win_tags):
+        if (shock_hits >= 2 or (shock_hits >= 1 and (peak_z_db >= 1.4 or peak_wpm_local >= 165.0))) and not any("dB_PEAK" in t or "SCREAM" in t for t in win_tags):
             win_tags.append("[WPM_SPIKE:SHOCK_EXCLAIM]")
         streamer_spoken_sec = 0.0
         for si_l, s in enumerate(win_sents):
             m, sec_f = divmod(max(0.0, s["start"]), 60.0)
             q_tag = " [CHAT_QUESTION_CLUSTER]" if (q_cluster and si_l == len(win_sents) // 2) else ""
             lines.append(f"[{int(m):02d}:{sec_f:04.1f} | {s['speaker_tag']}{q_tag}] {s['text']}")
+            screenplay_lines.append(
+                _format_screenplay_line(s, raw_bins, chat_scores, chat_meta, hm_raw, face_scores, wpm_map, q_tag=q_tag)
+            )
             if s.get("speaker_tag") in ("[STREAMER]", "STREAMER"):
                 streamer_spoken_sec += max(0.0, min(w_end, float(s["end"])) - max(w_start, float(s["start"])))
             for tg in (s.get("tags") or []):
@@ -720,11 +869,10 @@ def extract_top_candidates(
             (1.15 if peak_z_db >= 2.8 else (0.85 if peak_z_db >= 2.1 else (0.35 if peak_z_db >= 1.4 else 0.0)))
             + (0.85 if peak_z_crowd >= 2.0 else (0.45 if peak_z_crowd >= 1.0 else 0.0))
             + (0.65 if peak_z_face >= 1.2 else 0.0)
-            + (0.65 if wpm_val >= 145.0 else (0.35 if wpm_val >= 125.0 else 0.0))
+            + (0.65 if max(wpm_val, peak_wpm_local) >= 155.0 else (0.35 if max(wpm_val, peak_wpm_local) >= 130.0 else 0.0))
             + (0.45 if shock_hits >= 2 else (0.20 if shock_hits >= 1 else 0.0))
         )
-        # Penalize passive/silent cutscene stretches where streamer is mostly silent
-        silence_penalty = 0.85 if (dense_tx and streamer_silence_ratio > 0.65 and peak_z_db < 2.2 and peak_z_face < 1.2) else 0.0
+        silence_penalty = 0.85 if (dense_tx and total_speech_ratio < 0.15 and streamer_silence_ratio > 0.85 and peak_z_db < 2.2) else 0.0
         est_virality = max(4.0, min(9.9, round(6.5 + min(1.8, v_curve[t_peak] * 0.48) + (0.85 if len(beat_secs) >= 2 else 0.0) + min(1.55, sig_strength) - silence_penalty, 2)))
         if len(beat_secs) >= 2:
             win_tags.append(f"[MULTI_BEAT:{len(beat_secs)}]")
@@ -736,6 +884,7 @@ def extract_top_candidates(
             "window_start": round(w_start, 2),
             "window_end": round(w_end, 2),
             "window_duration": round(w_end - w_start, 2),
+            "is_sliding_fallback": used_sliding_fallback,
             "virality_score": round(v_curve[t_peak], 3),
             "est_virality_10": est_virality,
             "multi_beat_count": len(beat_secs),
@@ -746,11 +895,14 @@ def extract_top_candidates(
             "z_heatmap": round(peak_z_hm, 2),
             "heatmap_value": round(peak_hm_val, 3),
             "z_face": peak_z_face,
+            "total_speech_ratio": round(total_speech_ratio, 3),
+            "streamer_speech_ratio": round(streamer_speech_ratio, 3),
             "streamer_silence_ratio": streamer_silence_ratio,
             "signal_tags": win_tags,
             "chat_question_cluster": bool(cm.get("question_cluster", False)),
             "chat_samples": cm.get("msgs") or [],
             "transcript_lines": lines,
+            "screenplay_lines": screenplay_lines,
             "raw_text": " ".join(s.get("text", "") for s in win_sents).strip(),
             "grid_path": "",
             "frame_timestamps": [],
@@ -760,12 +912,12 @@ def extract_top_candidates(
 
 
 def get_adaptive_clip_targets(duration_sec: float) -> tuple[int, int, int]:
-    """Scale candidate extraction and target clip counts dynamically by chunk duration."""
+    """Scale Scout candidate extraction (10-12 windows) and quality-first Editor cap (0-4 clips)."""
     if duration_sec < 480.0:
-        return 6, 2, 3
+        return 6, 0, 2
     if duration_sec <= 1500.0:
-        return 10, 4, 6
-    return 14, 6, 10
+        return 10, 0, 3
+    return 12, 0, 4
 
 
 def _measure_webcam_activity(video_path: str, w_start: float, w_end: float, cam_box: dict) -> float:
@@ -1060,23 +1212,30 @@ def main():
     if args.min_virality > 0.0:
         raw_candidates = [
             c for c in raw_candidates
-            if float(c.get("est_virality_10", 0.0)) >= args.min_virality
-            and (int(c.get("multi_beat_count", 0)) >= 2 or float(c.get("heatmap_value", 0.0)) >= 0.55 or float(c.get("est_virality_10", 0.0)) >= args.min_virality + 0.5)
+            if c.get("is_sliding_fallback")
+            or (
+                float(c.get("est_virality_10", 0.0)) >= args.min_virality
+                and (int(c.get("multi_beat_count", 0)) >= 2 or float(c.get("heatmap_value", 0.0)) >= 0.55 or float(c.get("est_virality_10", 0.0)) >= args.min_virality + 0.5)
+            )
         ]
 
     os.makedirs(args.grid_dir, exist_ok=True)
     font_path = _pick_font()
     candidates = []
+    cam_box_cfg = (
+        {"x": cam_cfg.get("cam_x", 0), "y": cam_cfg.get("cam_y", 0), "w": cam_cfg.get("cam_w", 0), "h": cam_cfg.get("cam_h", 0)}
+        if (isinstance(cam_cfg, dict) and cam_cfg.get("ai_found") and int(cam_cfg.get("cam_w") or 0) > 0)
+        else None
+    )
     if not args.skip_grids and video_path:
         active_batch = raw_candidates[:eff_top_k]
         reserves = raw_candidates[eff_top_k:]
         with ThreadPoolExecutor(max_workers=2) as ex:
             list(ex.map(lambda c: render_3x3_grid(video_path, c, args.grid_dir, font_path), active_batch))
         for c in active_batch:
-            cam_box_cfg = face_info.get("cam_box") if isinstance(face_info, dict) else None
             cam_act = _measure_webcam_activity(video_path, c["window_start"], c["window_end"], cam_box_cfg)
             c["webcam_activity"] = cam_act
-            is_passive = cam_act < 0.50 and float(c.get("z_db", 0.0)) < 1.2
+            is_passive = cam_act < 0.35 and float(c.get("z_db", 0.0)) < 1.2 and float(c.get("total_speech_ratio", 1.0)) < 0.15
             is_static = bool(c.get("grid_path") and is_grid_mostly_static(c["grid_path"]))
             if is_static or is_passive:
                 c["is_static_screen"] = is_static
@@ -1086,12 +1245,11 @@ def main():
                     render_3x3_grid(video_path, rep, args.grid_dir, font_path)
                     rep_act = _measure_webcam_activity(video_path, rep["window_start"], rep["window_end"], cam_box_cfg)
                     rep["webcam_activity"] = rep_act
-                    if not (rep.get("grid_path") and is_grid_mostly_static(rep["grid_path"])) and not (rep_act < 0.50 and float(rep.get("z_db", 0.0)) < 1.2):
+                    rep_passive = rep_act < 0.35 and float(rep.get("z_db", 0.0)) < 1.2 and float(rep.get("total_speech_ratio", 1.0)) < 0.15
+                    if not (rep.get("grid_path") and is_grid_mostly_static(rep["grid_path"])) and not rep_passive:
                         candidates.append(rep)
             else:
                 candidates.append(c)
-        if not candidates:
-            candidates = active_batch
     else:
         candidates = raw_candidates[:eff_top_k]
 
