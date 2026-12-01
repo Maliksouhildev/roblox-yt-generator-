@@ -150,7 +150,7 @@ class TestGta6WorkflowStructure(unittest.TestCase):
 
         csb_js = self.nodes_by_name["Create Subtitle Binary"]["parameters"]["jsCode"]
         self.assertIn("const subY = 1040;", csb_js)
-        self.assertIn("const captionY = isSplitCam ? 420 : 145;", csb_js)
+        self.assertIn("const captionY = isSplitCam ? 475 : 145;", csb_js)
         self.assertIn("WASTED", csb_js)
         self.assertIn("$`", csb_js)
 
@@ -531,7 +531,7 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             csb_js = by_n["Create Subtitle Binary"]["parameters"]["jsCode"]
             self.assertNotIn("|GTA|", csb_js)
             self.assertIn("const subY = 1040;", csb_js)
-            self.assertIn("const captionY = isSplitCam ? 135 : 145;", csb_js)
+            self.assertIn("const captionY = isSplitCam ? 475 : 145;", csb_js)
             self.assertIn("if (!useAssHookCaption)", csb_js)
             self.assertNotIn("drawbox", csb_js)
             self.assertNotIn("Auto-inject vine-boom", csb_js)
@@ -669,13 +669,13 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
                     if os.path.exists(tp):
                         os.remove(tp)
 
-            # 1) Single-line split-cam hook (<=28 chars) + zero drawbox + mixed-case + yellow highlight + subY=1040 + top safe-zone y=135
+            # 1) Single-line split-cam hook (<=28 chars) + zero drawbox + mixed-case + yellow highlight + subY=1040 + clear below seam y=475
             c1 = _run_case("GTA 6 INFLUENCERS ARE INSANE 😱", has_cam=True, dims="1920x1080")
             self.assertFalse(c1["remotionCalled"], "Remotion must be bypassed when ASS ViralCaption is active")
             self.assertIn("Style: ViralSubs,Lilita One,44,&HFFFFFF&,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,56,56,240,1", c1["ass"])
             self.assertIn("Style: ViralCaption,Lilita One,42,&HFFFFFF&,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,5,48,48,0,1", c1["ass"])
             d1_cap = [ln for ln in c1["ass"].splitlines() if ln.startswith("Dialogue: 2,")][0]
-            self.assertIn(r"{\pos(360,135)}", d1_cap)
+            self.assertIn(r"{\pos(360,475)}", d1_cap)
             self.assertIn("GTA 6", d1_cap)
             self.assertIn(r"{\c&H00E5FF&}influencers{\c&HFFFFFF&}", d1_cap)
             self.assertIn(r"{\c&H00E5FF&}insane{\c&HFFFFFF&}", d1_cap)
@@ -685,11 +685,11 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             self.assertIn("vstack=inputs=2[base]", c1["cmd"])
             self.assertNotIn("drawbox", c1["cmd"])
 
-            # 2) Two-line split-cam hook (29..40 chars) -> fontSize=34, top safe zone, zero drawbox
+            # 2) Two-line split-cam hook (29..40 chars) -> fontSize=34, clear below seam y=475, zero drawbox
             c2 = _run_case("INSANE SIX STAR POLICE CHASE THROUGHOUT", has_cam=True, dims="1920x1080")
             self.assertIn("Style: ViralCaption,Lilita One,34,&HFFFFFF&,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,5,48,48,0,1", c2["ass"])
             d2_line = [ln for ln in c2["ass"].splitlines() if ln.startswith("Dialogue: 2,")][0]
-            self.assertIn(r"{\pos(360,135)}", d2_line)
+            self.assertIn(r"{\pos(360,475)}", d2_line)
             self.assertIn(r"\N", d2_line)
             self.assertNotIn("drawbox", c2["cmd"])
 
@@ -869,9 +869,9 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             self.assertIn(r"),iw-trunc(ih*(720/1280)/2)*2)".replace("),", r"\,"), out["cmd"])
             cap_lines = [ln for ln in out["ass"].splitlines() if ln.startswith("Dialogue: 2,")]
             self.assertEqual(len(cap_lines), 3)
-            self.assertIn(r"\pos(360,135)", cap_lines[0])
+            self.assertIn(r"\pos(360,475)", cap_lines[0])
             self.assertIn(r"\pos(360,145)", cap_lines[1])
-            self.assertIn(r"\pos(360,135)", cap_lines[2])
+            self.assertIn(r"\pos(360,475)", cap_lines[2])
         finally:
             if os.path.exists(tp):
                 os.remove(tp)
@@ -1603,7 +1603,7 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             lt = clt.analyze_video_layout(vid_p, cam_hint=[460, 15, 160, 100], lock_pip=True)
             self.assertEqual(len(lt["segments"]), 1)
             self.assertEqual(lt["segments"][0]["mode"], "SPLIT_PIP")
-            self.assertEqual(lt["segments"][0]["caption_y"], 135)
+            self.assertEqual(lt["segments"][0]["caption_y"], 475)
 
         # 3) dynamic_jumpcut_engine allow_edge_cuts=False preserves opening/closing speech
         rms_info = {"frame_ms": 20, "threshold_db": -30.0, "rms_db": ([-48.0] * 100) + ([-16.0] * 800) + ([-48.0] * 120)}
@@ -1674,6 +1674,36 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
         finally:
             if os.path.exists(tp2):
                 os.remove(tp2)
+
+    def test_step3_title_verb_guard_and_sentence_tail_clamp(self):
+        """Regression from live VOD tests: preserve 'banned' when 'band' is in transcript, avoid 'He a viewer', and never leak overlapping next-sentence words."""
+        import sys
+        ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+        sys.path.insert(0, os.path.join(ROOT, "scripts"))
+        import gta6_vision_director as vd
+
+        kept = vd._strip_unspoken_clickbait("He banned a viewer in Roblox", "Mods, band, what's his name?")
+        self.assertIn("banned", kept.lower())
+
+        mangled = vd._strip_unspoken_clickbait("He hacked a lobby live", "Just walking around town.")
+        self.assertEqual(mangled, "")
+
+        words = [
+            {"word": "Alright", "start": 100.0, "end": 100.4},
+            {"word": "watch", "start": 100.5, "end": 100.9},
+            {"word": "this.", "start": 101.0, "end": 101.4},
+        ]
+        t = 101.5
+        for k in range(18):
+            tok = "y'all." if k == 17 else f"w{k}"
+            words.append({"word": tok, "start": round(t, 2), "end": round(t + 0.85, 2)})
+            t += 1.0
+        # Overlapping next-sentence tokens emitted by Whisper right at terminal word end ("y'all." ends at t-0.15)
+        words.append({"word": "I", "start": round(t - 0.55, 2), "end": round(t + 0.05, 2)})
+        words.append({"word": "have", "start": round(t + 0.05, 2), "end": round(t + 0.16, 2)})
+        starts = [float(w["start"]) for w in words]
+        ns0, ns1, sp, _, _ = vd._snap_boundary_with_words(100.0, t + 0.18, words, starts, t - 2.0, 95.0, t + 5.0)
+        self.assertTrue(sp.endswith("y'all."), f"Leaked overlapping words after terminal boundary: {sp!r} (ns1={ns1})")
 
 
 if __name__ == "__main__":

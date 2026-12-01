@@ -327,7 +327,7 @@ def smooth_and_merge_samples(samples: list, clip_duration: float, sample_dt: flo
             "mode": mode,
             "cam_box": avg_box,
             "face_cx": avg_fcx,
-            "caption_y": 135 if mode == "SPLIT_PIP" else 145,
+            "caption_y": 475 if mode == "SPLIT_PIP" else 145,
         })
     return out
 
@@ -408,7 +408,7 @@ def analyze_video_layout(video_path: str, cam_hint: list | None = None, lock_pip
                     "mode": "SPLIT_PIP",
                     "cam_box": [int(cam_hint[0]), int(cam_hint[1]), int(cam_hint[2]), int(cam_hint[3])],
                     "face_cx": round((cam_hint[0] + cam_hint[2] * 0.5) / float(max(1, orig_w)), 4),
-                    "caption_y": 135,
+                    "caption_y": 475,
                 }]
     return {
         "clip_duration": round(clip_duration, 3),

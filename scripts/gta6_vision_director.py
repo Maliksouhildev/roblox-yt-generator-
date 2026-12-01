@@ -892,15 +892,26 @@ def call_gemini_vision(parts_or_prompt, candidates: list, api_keys: list, models
 
 def _strip_unspoken_clickbait(text: str, transcript_text: str) -> str:
     """Part 1.4: Remove unspoken clickbait (GLITCH/HACK/EXPLOIT/MOD/BANNED/ACID LAB) and brand-unsafe drug/self-harm terms."""
+    src = str(text or "")
     t_low = str(transcript_text or "").lower()
 
     def _rep(m):
         tok = m.group(0).lower()
-        return m.group(0) if tok in t_low else ""
+        if tok in t_low:
+            return m.group(0)
+        # Whisper frequently transcribes "banned" as "ban" or "band"
+        if tok.startswith("ban") and re.search(r"\b(?:ban(?:ned|s|ning)?|band)\b", t_low):
+            return m.group(0)
+        return ""
 
-    cleaned = CLICKBAIT_FORBIDDEN_IF_UNSPOKEN_RE.sub(_rep, str(text or ""))
+    cleaned = CLICKBAIT_FORBIDDEN_IF_UNSPOKEN_RE.sub(_rep, src)
     cleaned = BRAND_SAFE_BANNED_RE.sub("", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    # Never leave a broken verbless clause like "He a viewer..." after mid-sentence verb removal
+    broken_re = r"\b(?:he|she|they|i|we|mods?|streamer)\s+(?:a|an|the|my|his|her|your)\b"
+    if re.search(broken_re, cleaned, re.I) and not re.search(broken_re, src, re.I):
+        return ""
+    return cleaned
 
 
 _HOOK_SPECIAL_CASE = {
@@ -1171,7 +1182,7 @@ def _build_short_description(cl: dict, cand_raw_txt: str = "", climax_q: str = "
 def _words_text(words: list, t0: float, t1: float) -> str:
     if not words:
         return ""
-    out = []
+    picked = []
     for w in words:
         ws = float(w.get("start", 0.0))
         we = float(w.get("end", ws))
@@ -1179,8 +1190,17 @@ def _words_text(words: list, t0: float, t1: float) -> str:
         if t0 <= mid <= t1:
             tok = str(w.get("word", "")).strip()
             if tok:
-                out.append(tok)
-    return " ".join(out).strip()
+                picked.append((ws, we, tok))
+    # Trim 1-3 dangling overlapping words leaked right after a terminal [.!?] within the closing 0.65s
+    if len(picked) >= 4:
+        for cut_idx in range(len(picked) - 1, max(-1, len(picked) - 5), -1):
+            _, we_c, tok_c = picked[cut_idx]
+            if cut_idx < len(picked) - 1 and we_c >= t1 - 0.65 and re.search(r"(?<!\.)[.!?][\"'\)]*$", tok_c):
+                tail_toks = [p[2] for p in picked[cut_idx + 1 :]]
+                if not re.search(r"[.!?][\"'\)]*$", tail_toks[-1]):
+                    picked = picked[: cut_idx + 1]
+                break
+    return " ".join(p[2] for p in picked).strip()
 
 
 def _trim_leading_dead_air(st: float, en: float, words: list, payoff_t: float, hi_bound: float | None = None) -> tuple[float, float]:
@@ -1309,7 +1329,8 @@ def _snap_boundary_with_words(
         dangling_end = bool(re.search(r"(?:--|—|,|:|\.\.\.|…|\b(?:and|but|so|or|to|the|a|an|if|that|with|for|of|in|on|at|like|want|know|see))$", tok, re.I))
         if (ends_term or gap_after >= 0.42) and not dangling_end:
             pen = (0.0 if ends_term else 3.0) + (18.0 if is_weak_mumble else 0.0) + (8.0 if (payoff_t > st and we < payoff_t + 1.5 and we < max_end - 2.0) else 0.0)
-            clean_ends.append((abs(we - min(max_target_end, pref_end)) + pen, min(hi, we + 0.30)))
+            tail_pad = min(0.28, max(0.03, next_start - we - 0.04)) if next_start > we + 0.04 else 0.04
+            clean_ends.append((abs(we - min(max_target_end, pref_end)) + pen, min(hi, we + tail_pad)))
     if clean_ends:
         clean_ends.sort(key=lambda x: x[0])
         en = round(clean_ends[0][1], 2)
@@ -1500,15 +1521,17 @@ def _snap_end_below_cap(seg: dict, max_end: float, words: list, min_seg_dur: flo
         seg["end"] = round(max(seg_st + min_seg_dur, max_end), 2)
         return
     clean_cands = []
-    for w in words:
+    for idx_w, w in enumerate(words):
         we = float(w.get("end", w.get("start", 0.0)))
         if we < seg_st + min_seg_dur or we > max_end:
             continue
         tok = str(w.get("word", "")).strip()
         if re.search(r"(?<!\.)[.!?][\"'\)]*$", tok) and "..." not in tok and "…" not in tok:
-            clean_cands.append(we)
+            nxt_st = float(words[idx_w + 1].get("start", we + 0.5)) if idx_w + 1 < len(words) else (we + 0.5)
+            pad = min(0.25, max(0.03, nxt_st - we - 0.04)) if nxt_st > we + 0.04 else 0.04
+            clean_cands.append(min(max_end, we + pad))
     if clean_cands:
-        seg["end"] = round(min(max_end, clean_cands[-1] + 0.25), 2)
+        seg["end"] = round(clean_cands[-1], 2)
     else:
         # Fall back to latest word boundary <= max_end so we never slice inside a word
         word_ends = [float(w.get("end", 0.0)) for w in words if seg_st + min_seg_dur <= float(w.get("end", 0.0)) <= max_end]

@@ -1969,7 +1969,7 @@ const camZoomEnable = climaxEnable;
 // Zone 3 (y = 1000):      Dynamic Spoken Subtitles (clean lower-third above YouTube Shorts bottom UI)
 const isSplitCam = hasCam && !isVertical;
 const subY = 1040;
-const captionY = isSplitCam ? 135 : 145;
+const captionY = isSplitCam ? 475 : 145;
 const capFontSize = hookBanner.fontSize;
 
 let assContent = [
@@ -2166,7 +2166,7 @@ let layoutSegments = (layoutTimeline && Array.isArray(layoutTimeline.segments) &
       mode: String(s.mode || 'SPLIT_PIP'),
       cam_box: Array.isArray(s.cam_box) && s.cam_box.length === 4 ? s.cam_box : null,
       face_cx: Number(s.face_cx) || 0.5,
-      caption_y: String(s.mode) === 'SPLIT_PIP' ? 135 : 145
+      caption_y: String(s.mode) === 'SPLIT_PIP' ? 475 : 145
     })).filter(s => s.end > s.start + 0.05)
   : [];
 
@@ -2178,7 +2178,7 @@ if (layoutSegments.length === 0) {
     mode: fallbackMode,
     cam_box: isSplitCam ? [camX, camY, camW, camH] : null,
     face_cx: 0.5,
-    caption_y: isSplitCam ? 135 : 145
+    caption_y: isSplitCam ? 475 : 145
   }];
 }
 
