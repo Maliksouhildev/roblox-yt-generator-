@@ -34,9 +34,9 @@ GEMINI_KEY_FILES = [
     "/files/temp/all_ai_creds.json",
 ]
 VISION_MODELS = [
-    "gemini-3.1-flash-lite",
-    "gemini-2.5-flash",
-    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.5-flash-lite",
+    "gemini-3.6-flash",
 ]
 TARGET_ASPECT = 720.0 / 380.0  # 1.8947 matching zero-gap Short top box (720x380)
 
@@ -100,8 +100,8 @@ def _parse_vision_json(raw_text: str) -> dict | None:
     if has_s and len(wb) == 4:
         bh = float(wb[2]) - float(wb[0])
         bw = float(wb[3]) - float(wb[1])
-        # Sanity bounds: reject tiny UI badges or full-screen boxes (>65% screen area)
-        if bh < 50 or bw < 50 or (bh * bw) > 650000:
+        # Sanity bounds: reject tiny UI badges or oversized boxes (>32% screen area that swallow gameplay)
+        if bh < 50 or bw < 50 or (bh * bw) > 320000:
             has_s = False
     return {
         "has_streamer": has_s,
@@ -532,16 +532,17 @@ def sanitize_crop(cx: int, cy: int, fw: int, fh: int, camera_type: str, box_coor
         if aspect < 1.55:
             # Narrow or vertical physical box (phone streams, 4:3 boxes)
             # PRESERVE EXACT PHYSICAL BOUNDARIES: Zero game/menu bleed!
-            cam_w = bw
-            cam_h = bh
+            cam_w = min(bw, int(real_w * 0.38))
+            cam_h = min(bh, int(real_h * 0.45))
             cam_x = bx
             cam_y = by
         else:
-            # Wide 16:9 physical box: crop within box centered on face
-            target_h = max(230, min(bh, int(fh * 2.3)))
+            # Wide 16:9 physical box: crop tightly inside box centered on face (never exceed 38% width)
+            max_box_w = min(bw, int(real_w * 0.38))
+            target_h = max(210, min(bh, int(fh * 2.2), int(real_h * 0.40)))
             target_w = int(target_h * CAM_ASPECT)
-            if target_w > bw:
-                target_w = bw
+            if target_w > max_box_w:
+                target_w = max_box_w
                 target_h = int(target_w / CAM_ASPECT)
 
             cam_h = target_h
@@ -552,8 +553,8 @@ def sanitize_crop(cx: int, cy: int, fw: int, fh: int, camera_type: str, box_coor
         final_type = "box"
 
     elif camera_type == "green_screen_docked" or cy >= real_h * 0.48 or (cy + fh // 2) >= real_h * 0.78:
-        target_h = max(360, min(410, int(fh * 1.90)))
-        target_w = int(target_h * CAM_ASPECT)
+        target_h = max(280, min(390, int(fh * 1.90)))
+        target_w = min(int(real_w * 0.36), int(target_h * CAM_ASPECT))
         cam_h = target_h
         cam_w = target_w
 
@@ -567,16 +568,16 @@ def sanitize_crop(cx: int, cy: int, fw: int, fh: int, camera_type: str, box_coor
             cam_y = max(0, real_h - cam_h)
             if cam_y > head_top - 20:
                 needed_h = real_h - max(0, head_top - 35)
-                cam_h = min(460, needed_h)
-                cam_w = int(cam_h * CAM_ASPECT)
+                cam_h = min(410, needed_h)
+                cam_w = min(int(real_w * 0.36), int(cam_h * CAM_ASPECT))
                 cam_y = real_h - cam_h
 
         cam_x = max(0, min(real_w - cam_w, int(cx - (cam_w / 2.0))))
         final_type = "green_screen_docked"
 
     else:
-        target_h = max(240, min(440, int(fh * 2.3)))
-        target_w = int(target_h * CAM_ASPECT)
+        target_h = max(220, min(380, int(fh * 2.0)))
+        target_w = min(int(real_w * 0.34), int(target_h * 1.65))
         cam_h = target_h
         cam_w = target_w
         cam_x = max(0, min(real_w - cam_w, int(cx - (cam_w / 2.0))))

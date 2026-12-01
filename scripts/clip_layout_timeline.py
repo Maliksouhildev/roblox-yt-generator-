@@ -141,9 +141,9 @@ def _estimate_pip_box_from_face(face_norm: list, orig_w: int, orig_h: int, small
     cx = nx + nw * 0.5
     cy = ny + nh * 0.5
 
-    # Standard PiP webcam aspect ratio (~720:420 = 1.714) sized comfortably around head + shoulders
-    box_h_norm = max(0.22, min(0.36, nh * 2.5))
-    box_w_norm = max(0.18, min(0.34, box_h_norm * (720.0 / 420.0) * (orig_h / max(1, orig_w))))
+    # Standard PiP webcam aspect ratio (~720:420 = 1.714) sized tightly around head + shoulders (zero gameplay bleed)
+    box_h_norm = max(0.20, min(0.32, nh * 2.3))
+    box_w_norm = max(0.16, min(0.30, box_h_norm * (720.0 / 420.0) * (orig_h / max(1, orig_w))))
 
     # Snap cleanly to corners if face is near edges, otherwise center around face
     bx_norm = cx - box_w_norm * 0.5
@@ -209,7 +209,7 @@ def _classify_frame(small_bgr, yunet, haar, orig_w: int, orig_h: int, cam_hint: 
     game_y_norm = min(0.10, max(0.0, 1.0 - game_h_norm))
     game_crop_norm = [game_x_norm, game_y_norm, game_w_norm, game_h_norm]
 
-    is_large_centered = (nh >= 0.22 or nw >= 0.14) and (0.25 <= fcx <= 0.75)
+    is_large_centered = (nh >= 0.24 or nw >= 0.15) and (0.26 <= fcx <= 0.74)
     pip_box = _estimate_pip_box_from_face(face, orig_w, orig_h, small_bgr)
     if cam_hint and len(cam_hint) == 4 and cam_hint[2] > 0 and cam_hint[3] > 0:
         # Use VOD cam_hint if the detected face falls inside it (zero jitter)
@@ -221,9 +221,8 @@ def _classify_frame(small_bgr, yunet, haar, orig_w: int, orig_h: int, cam_hint: 
             pip_box = [int(cam_hint[0]), int(cam_hint[1]), int(cam_hint[2]), int(cam_hint[3])]
 
     cam_area_frac = (pip_box[2] * pip_box[3]) / float(max(1, orig_w * orig_h))
-    dup_overlap = _overlap_fraction([nx, ny, nw, nh], game_crop_norm)
 
-    if is_large_centered or cam_area_frac > 0.45 or dup_overlap > 0.25:
+    if is_large_centered or cam_area_frac > 0.42:
         return {"mode": "FULLSCREEN_CAM", "cam_box": None, "face_cx": round(fcx, 4)}
 
     return {"mode": "SPLIT_PIP", "cam_box": pip_box, "face_cx": round(fcx, 4)}
@@ -238,7 +237,7 @@ def smooth_and_merge_samples(samples: list, clip_duration: float, sample_dt: flo
             "mode": "FULLSCREEN_GAME",
             "cam_box": None,
             "face_cx": 0.5,
-            "caption_y": 175,
+            "caption_y": 145,
         }]
 
     # 1. Temporal hysteresis: replace runs shorter than 3 samples (< 1.5s) with neighbor state
@@ -328,12 +327,12 @@ def smooth_and_merge_samples(samples: list, clip_duration: float, sample_dt: flo
             "mode": mode,
             "cam_box": avg_box,
             "face_cx": avg_fcx,
-            "caption_y": 420 if mode == "SPLIT_PIP" else 175,
+            "caption_y": 135 if mode == "SPLIT_PIP" else 145,
         })
     return out
 
 
-def analyze_video_layout(video_path: str, cam_hint: list | None = None) -> dict:
+def analyze_video_layout(video_path: str, cam_hint: list | None = None, lock_pip: bool = True) -> dict:
     if not os.path.exists(video_path):
         raise FileNotFoundError(f"Video not found: {video_path}")
     cap = cv2.VideoCapture(video_path)
@@ -397,6 +396,20 @@ def analyze_video_layout(video_path: str, cam_hint: list | None = None) -> dict:
         cap.release()
 
     segments = smooth_and_merge_samples(samples, clip_duration, sample_dt=dt)
+    # Lock SPLIT_PIP across the whole clip when a persistent PiP cam_hint exists (kills mid-clip webcam disappearances & NPC false-face flips)
+    if lock_pip and cam_hint and len(cam_hint) == 4 and cam_hint[2] > 0 and cam_hint[3] > 0:
+        hint_frac = (cam_hint[2] * cam_hint[3]) / float(max(1, orig_w * orig_h))
+        if hint_frac <= 0.35:
+            fs_samples = sum(1 for s in samples if s.get("mode") == "FULLSCREEN_CAM")
+            if not samples or (fs_samples / float(len(samples))) < 0.75:
+                segments = [{
+                    "start": 0.0,
+                    "end": round(clip_duration, 3),
+                    "mode": "SPLIT_PIP",
+                    "cam_box": [int(cam_hint[0]), int(cam_hint[1]), int(cam_hint[2]), int(cam_hint[3])],
+                    "face_cx": round((cam_hint[0] + cam_hint[2] * 0.5) / float(max(1, orig_w)), 4),
+                    "caption_y": 135,
+                }]
     return {
         "clip_duration": round(clip_duration, 3),
         "width": orig_w,

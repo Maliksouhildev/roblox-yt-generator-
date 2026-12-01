@@ -531,7 +531,7 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             csb_js = by_n["Create Subtitle Binary"]["parameters"]["jsCode"]
             self.assertNotIn("|GTA|", csb_js)
             self.assertIn("const subY = 1040;", csb_js)
-            self.assertIn("const captionY = isSplitCam ? 420 : 145;", csb_js)
+            self.assertIn("const captionY = isSplitCam ? 135 : 145;", csb_js)
             self.assertIn("if (!useAssHookCaption)", csb_js)
             self.assertNotIn("drawbox", csb_js)
             self.assertNotIn("Auto-inject vine-boom", csb_js)
@@ -669,13 +669,13 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
                     if os.path.exists(tp):
                         os.remove(tp)
 
-            # 1) Single-line split-cam hook (<=28 chars) + zero drawbox + mixed-case + yellow highlight + subY=1040 + y=420 seam
+            # 1) Single-line split-cam hook (<=28 chars) + zero drawbox + mixed-case + yellow highlight + subY=1040 + top safe-zone y=135
             c1 = _run_case("GTA 6 INFLUENCERS ARE INSANE 😱", has_cam=True, dims="1920x1080")
             self.assertFalse(c1["remotionCalled"], "Remotion must be bypassed when ASS ViralCaption is active")
-            self.assertIn("Style: ViralSubs,Lilita One,48,&HFFFFFF&,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,20,20,240,1", c1["ass"])
-            self.assertIn("Style: ViralCaption,Lilita One,42,&HFFFFFF&,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,5,40,40,0,1", c1["ass"])
+            self.assertIn("Style: ViralSubs,Lilita One,44,&HFFFFFF&,&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,56,56,240,1", c1["ass"])
+            self.assertIn("Style: ViralCaption,Lilita One,42,&HFFFFFF&,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,5,48,48,0,1", c1["ass"])
             d1_cap = [ln for ln in c1["ass"].splitlines() if ln.startswith("Dialogue: 2,")][0]
-            self.assertIn(r"{\q2\pos(360,420)}", d1_cap)
+            self.assertIn(r"{\pos(360,135)}", d1_cap)
             self.assertIn("GTA 6", d1_cap)
             self.assertIn(r"{\c&H00E5FF&}influencers{\c&HFFFFFF&}", d1_cap)
             self.assertIn(r"{\c&H00E5FF&}insane{\c&HFFFFFF&}", d1_cap)
@@ -685,11 +685,11 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             self.assertIn("vstack=inputs=2[base]", c1["cmd"])
             self.assertNotIn("drawbox", c1["cmd"])
 
-            # 2) Two-line split-cam hook (29..40 chars) -> fontSize=34, flush seam, zero drawbox
+            # 2) Two-line split-cam hook (29..40 chars) -> fontSize=34, top safe zone, zero drawbox
             c2 = _run_case("INSANE SIX STAR POLICE CHASE THROUGHOUT", has_cam=True, dims="1920x1080")
-            self.assertIn("Style: ViralCaption,Lilita One,34,&HFFFFFF&,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,5,40,40,0,1", c2["ass"])
+            self.assertIn("Style: ViralCaption,Lilita One,34,&HFFFFFF&,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,5,48,48,0,1", c2["ass"])
             d2_line = [ln for ln in c2["ass"].splitlines() if ln.startswith("Dialogue: 2,")][0]
-            self.assertIn(r"{\q2\pos(360,420)}", d2_line)
+            self.assertIn(r"{\pos(360,135)}", d2_line)
             self.assertIn(r"\N", d2_line)
             self.assertNotIn("drawbox", c2["cmd"])
 
@@ -708,10 +708,10 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             d_verb = [ln for ln in c_verb["ass"].splitlines() if ln.startswith("Dialogue: 2,")][0]
             self.assertFalse(d_verb.lower().endswith("despise"))
 
-            # 4) Vertical / no-cam mode -> captionY = 175
+            # 4) Vertical / no-cam mode -> captionY = 145
             c3 = _run_case("SIX STAR COPS IN GTA", has_cam=False, dims="720x1280")
             d3_cap = [ln for ln in c3["ass"].splitlines() if ln.startswith("Dialogue: 2,")][0]
-            self.assertIn(r"{\q2\pos(360,175)}", d3_cap)
+            self.assertIn(r"{\pos(360,145)}", d3_cap)
             self.assertIn("GTA", d3_cap)
 
     def test_progressive_subtitles_silence_clamp_and_natural_sidecar(self):
@@ -821,7 +821,7 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             self.assertGreaterEqual(len(res_lt["segments"]), 1)
             self.assertEqual(res_lt["segments"][0]["mode"], "FULLSCREEN_CAM")
             self.assertIsNone(res_lt["segments"][0]["cam_box"])
-            self.assertEqual(res_lt["segments"][0]["caption_y"], 175)
+            self.assertEqual(res_lt["segments"][0]["caption_y"], 145)
 
         # 2) Mid-clip transition SPLIT_PIP -> FULLSCREEN_CAM -> SPLIT_PIP in Create Subtitle Binary
         with open(os.path.join(repo_root, "workflows/gta6_vision_shorts_workflow.json"), encoding="utf-8") as f:
@@ -869,9 +869,9 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             self.assertIn(r"),iw-trunc(ih*(720/1280)/2)*2)".replace("),", r"\,"), out["cmd"])
             cap_lines = [ln for ln in out["ass"].splitlines() if ln.startswith("Dialogue: 2,")]
             self.assertEqual(len(cap_lines), 3)
-            self.assertIn(r"\pos(360,420)", cap_lines[0])
-            self.assertIn(r"\pos(360,175)", cap_lines[1])
-            self.assertIn(r"\pos(360,420)", cap_lines[2])
+            self.assertIn(r"\pos(360,135)", cap_lines[0])
+            self.assertIn(r"\pos(360,145)", cap_lines[1])
+            self.assertIn(r"\pos(360,135)", cap_lines[2])
         finally:
             if os.path.exists(tp):
                 os.remove(tp)
@@ -881,7 +881,7 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
         self.assertIn("virality_score || 0) >= 6.8", split_code)
         ext_code = nodes_map["6. Extract Viral Segments"]["parameters"]["jsCode"]
         self.assertIn("silTail > 1.2", ext_code)
-        self.assertIn("totalClipDur > 38.0", ext_code)
+        self.assertIn("totalClipDur > 45.0", ext_code)
 
     def test_no_loop_killing_throws_or_empty_returns_and_skip_gates(self):
         """Verify 6. Extract Viral Segments & Create Subtitle Binary return _skip_clip instead of throwing/[], and skip gates route cleanly back to Loop Clips."""
@@ -1574,6 +1574,106 @@ class TestGta6PeakAndVisionLogic(unittest.TestCase):
             self.assertNotIn("gta 6", norm["clips"][0]["yt_title"].lower())
             self.assertGreaterEqual(norm["clips"][0]["total_duration_sec"], 25.0)
             self.assertLessEqual(norm["clips"][0]["total_duration_sec"], 45.0)
+
+    def test_step2_cam_crop_lock_sentence_trim_and_caption_fallback(self):
+        """Verify Step 2 fixes: tight webcam crop bounds, locked SPLIT_PIP against mid-clip drops, --no-edge-cuts, 45s sentence trim, and transcript.json caption fallback."""
+        import subprocess
+        import tempfile
+        import cam_detector as cd
+        import scripts.clip_layout_timeline as clt
+        import scripts.dynamic_jumpcut_engine as dje
+
+        # 1) cam_detector rejects >32% area Vision boxes & clamps floating/box crops <= 38% width
+        oversized = cd._parse_vision_json('{"has_streamer": true, "type": "box", "webcam_box": [0, 300, 600, 1000], "face_box": [50, 750, 180, 880]}')
+        self.assertFalse(oversized["has_streamer"])
+        tight_float = cd.sanitize_crop(1750, 140, 160, 180, "floating", real_w=1920, real_h=1080)
+        self.assertLessEqual(tight_float["cam_w"], int(1920 * 0.36))
+        self.assertLessEqual(tight_float["cam_h"], int(1080 * 0.40))
+
+        # 2) clip_layout_timeline locks SPLIT_PIP when cam_hint is a PiP box (no mid-clip vanish like Clip 4)
+        import cv2
+        import numpy as np
+        with tempfile.TemporaryDirectory() as td:
+            vid_p = os.path.join(td, "pip_test.mp4")
+            fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+            vw = cv2.VideoWriter(vid_p, fourcc, 10.0, (640, 360))
+            for _ in range(40):
+                vw.write(np.zeros((360, 640, 3), dtype=np.uint8))
+            vw.release()
+            lt = clt.analyze_video_layout(vid_p, cam_hint=[460, 15, 160, 100], lock_pip=True)
+            self.assertEqual(len(lt["segments"]), 1)
+            self.assertEqual(lt["segments"][0]["mode"], "SPLIT_PIP")
+            self.assertEqual(lt["segments"][0]["caption_y"], 135)
+
+        # 3) dynamic_jumpcut_engine allow_edge_cuts=False preserves opening/closing speech
+        rms_info = {"frame_ms": 20, "threshold_db": -30.0, "rms_db": ([-48.0] * 100) + ([-16.0] * 800) + ([-48.0] * 120)}
+        motion_info = {"game_vals": {}, "cam_vals": {}, "game_med": 10.0, "game_p75": 15.0, "cam_med": 1.0, "cam_p75": 2.0}
+        plan_no_edge = dje.plan_jumpcuts(20.4, rms_info, motion_info, allow_edge_cuts=False)
+        self.assertFalse(any(c["reason"] in ("dead_intro", "dead_outro") for c in plan_no_edge["cut_regions"]))
+
+        # 4) 6. Extract Viral Segments trims >45s on sentence end & Create Subtitle Binary falls back to transcript.json
+        with open(os.path.join(ROOT, "workflows", "gta6_vision_shorts_workflow.json"), "r", encoding="utf-8") as f:
+            wf = json.load(f)
+        nodes_map = {n["name"]: n for n in wf["nodes"]}
+        ext_js = nodes_map["6. Extract Viral Segments"]["parameters"]["jsCode"]
+        csb_js = nodes_map["Create Subtitle Binary"]["parameters"]["jsCode"]
+
+        # Build 48s transcript with clean sentence end at 41.2s and another sentence 41.8..48.5s
+        words_long = []
+        t_cur = 10.0
+        for wi in range(45):
+            tok = f"w{wi}." if wi in (15, 34, 44) else f"w{wi}"
+            words_long.append({"word": tok, "start": round(t_cur, 2), "end": round(t_cur + 0.5, 2)})
+            t_cur += 0.85
+        clip_48s = {
+            "clip_number": 1, "title": "Long Arc Test", "detected_game": "Fortnite",
+            "hook_caption": "Clean Fortnite shockwave arc", "start_time": 10.0, "end_time": 57.5,
+            "payoff_time": 38.0, "segments": [{"start": 10.0, "end": 57.5, "role": "CONTINUOUS_ARC"}],
+            "virality_score": 8.9,
+        }
+        js_ext = (
+            "const _it = { json: " + json.dumps(clip_48s) + " };\n"
+            "const $input = { item: _it, all: () => [_it] };\n"
+            "const $ = (n) => ({ first: () => ({ json: n === '3. Groq Whisper' ? { words: " + json.dumps(words_long) + " } : {} }), item: _it });\n"
+            "console.log(JSON.stringify((function(){\n" + ext_js + "\n})()));\n"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+            tf.write(js_ext)
+            tp1 = tf.name
+        try:
+            r1 = subprocess.run(["node", tp1], capture_output=True, text=True, timeout=15)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            out1 = json.loads(r1.stdout)[0]["json"]
+            self.assertLessEqual(out1["duration"], 45.0)
+            self.assertTrue(out1["spoken_text"].endswith("."), f"Ended mid-sentence: {out1['spoken_text']}")
+        finally:
+            if os.path.exists(tp1):
+                os.remove(tp1)
+
+        # Create Subtitle Binary: empty 7d SRT -> slices from /files/temp/transcript.json
+        tx_doc = {"words": [{"word": "Wait", "start": 100.5, "end": 100.9}, {"word": "watch", "start": 101.0, "end": 101.4}, {"word": "this!", "start": 101.5, "end": 102.0}]}
+        js_csb = (
+            "const origReq = require;\n"
+            "require = (m) => m === 'fs' ? { existsSync: (p) => p === '/files/temp/transcript.json', readFileSync: (p) => p === '/files/temp/transcript.json' ? " + json.dumps(json.dumps(tx_doc)) + " : '{}', writeFileSync: () => {}, mkdirSync: () => {} } : (m === 'child_process' ? { execSync: () => '28.0' } : origReq(m));\n"
+            "const _it = { json: { words: [] } };\n"
+            "const _clip = { json: { clip_number: 1, detected_game: 'Fortnite', duration: 28.0, segments: [{start: 100.0, end: 128.0}], title: 'Test Fallback', hook_caption: 'Watch this Fortnite play', has_webcam: true } };\n"
+            "const $input = { item: _it, first: () => _it, all: () => [_it] };\n"
+            "const $ = (n) => ({ item: n === 'Loop Clips' ? _clip : _it, last: () => n === 'Parse Cam Config' ? { json: { ai_found: true, cam_x: 1400, cam_y: 40, cam_w: 440, cam_h: 260 } } : { json: {} }, first: () => ({ json: {} }) });\n"
+            "const out = (function(){\n" + csb_js + "\n})();\n"
+            "console.log(JSON.stringify({ ass: Buffer.from(out[0].binary.data.data, 'base64').toString('utf8') }));\n"
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8") as tf:
+            tf.write(js_csb)
+            tp2 = tf.name
+        try:
+            r2 = subprocess.run(["node", tp2], capture_output=True, text=True, timeout=15)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            ass_out = json.loads(r2.stdout)["ass"]
+            self.assertIn("Dialogue: 1,", ass_out, "transcript.json fallback must emit ViralSubs when 7d returns empty words")
+            self.assertIn("WAIT", ass_out)
+        finally:
+            if os.path.exists(tp2):
+                os.remove(tp2)
 
 
 if __name__ == "__main__":

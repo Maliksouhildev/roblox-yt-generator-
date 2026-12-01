@@ -1381,7 +1381,7 @@ return [{ pairedItem: { item: 0 }, json: { command: ffmpegCmd, clip_title: clipT
     })
     _7bExtractClipAudio = {
         command:
-            'python3 /files/dynamic_jumpcut_engine.py "/files/temp/concatenated_clip.mp4" && ffmpeg -loglevel error -y -i "/files/temp/concatenated_clip.mp4" -vn -acodec libmp3lame -q:a 5 "/files/temp/temp_audio.mp3" && ffmpeg -loglevel error -y -i "/files/temp/concatenated_clip.mp4" -vn -ar 16000 -ac 1 -f wav "/files/temp/temp_audio.wav" && python3 -c "import subprocess,struct,math,json; pcm=subprocess.check_output([\'ffmpeg\',\'-hide_banner\',\'-loglevel\',\'error\',\'-i\',\'/files/temp/temp_audio.wav\',\'-vn\',\'-af\',\'highpass=f=300,lowpass=f=3400\',\'-ac\',\'1\',\'-ar\',\'16000\',\'-f\',\'s16le\',\'pipe:1\']); step=320; samples=struct.unpack(\'<\'+str(len(pcm)//2)+\'h\', pcm); rms=[round(20*math.log10(max(1e-5, math.sqrt(sum(s*s for s in samples[i:i+step])/max(1,len(samples[i:i+step])))/32768.0)),2) for i in range(0,len(samples),step)]; s_rms=sorted(rms) if rms else [-55.0]; p25=s_rms[len(s_rms)//4]; thresh=round(max(-40.0, min(-26.0, p25+6.5)),2); open(\'/files/temp/speech_rms.json\',\'w\').write(json.dumps({\'frame_ms\':20,\'threshold_db\':thresh,\'p25_db\':round(p25,2),\'rms_db\':rms}))" && python3 /files/scream_detector.py "/files/temp/temp_audio.mp3" "/files/temp/screams.json" && python3 /files/clip_layout_timeline.py "/files/temp/concatenated_clip.mp4" "/files/temp/layout_timeline.json"',
+            'python3 /files/dynamic_jumpcut_engine.py "/files/temp/concatenated_clip.mp4" --no-edge-cuts --min-pause 1.8 --min-final-dur 20.0 && ffmpeg -loglevel error -y -i "/files/temp/concatenated_clip.mp4" -vn -acodec libmp3lame -q:a 5 "/files/temp/temp_audio.mp3" && ffmpeg -loglevel error -y -i "/files/temp/concatenated_clip.mp4" -vn -ar 16000 -ac 1 -f wav "/files/temp/temp_audio.wav" && python3 -c "import subprocess,struct,math,json; pcm=subprocess.check_output([\'ffmpeg\',\'-hide_banner\',\'-loglevel\',\'error\',\'-i\',\'/files/temp/temp_audio.wav\',\'-vn\',\'-af\',\'highpass=f=300,lowpass=f=3400\',\'-ac\',\'1\',\'-ar\',\'16000\',\'-f\',\'s16le\',\'pipe:1\']); step=320; samples=struct.unpack(\'<\'+str(len(pcm)//2)+\'h\', pcm); rms=[round(20*math.log10(max(1e-5, math.sqrt(sum(s*s for s in samples[i:i+step])/max(1,len(samples[i:i+step])))/32768.0)),2) for i in range(0,len(samples),step)]; s_rms=sorted(rms) if rms else [-55.0]; p25=s_rms[len(s_rms)//4]; thresh=round(max(-40.0, min(-26.0, p25+6.5)),2); open(\'/files/temp/speech_rms.json\',\'w\').write(json.dumps({\'frame_ms\':20,\'threshold_db\':thresh,\'p25_db\':round(p25,2),\'rms_db\':rms}))" && python3 /files/scream_detector.py "/files/temp/temp_audio.mp3" "/files/temp/screams.json" && python3 /files/clip_layout_timeline.py "/files/temp/concatenated_clip.mp4" "/files/temp/layout_timeline.json"',
     };
 
     @node({
@@ -1465,7 +1465,7 @@ return [{ pairedItem: { item: 0 }, json: { command: ffmpegCmd, clip_title: clipT
     CreateSubtitleBinary = {
         jsCode: `const NL = String.fromCharCode(10);
 const BS = String.fromCharCode(92);
-const FONT_SIZE = 48;
+const FONT_SIZE = 44;
 const MAIN_COLOR = "&HFFFFFF&";
 
 // High-Impact Categorical Dictionaries for Dynamic Word Highlighting
@@ -1589,7 +1589,7 @@ try {
     reaction_triggers: (clipData && Array.isArray(clipData.reaction_triggers)) ? clipData.reaction_triggers : [],
     title: String((clipData && clipData.title) || '')
   }));
-  if (process.env.SKIP_ZOOM_CHOREOGRAPHER !== '1' && fs.existsSync('/files/zoom_choreographer.py') && fs.existsSync('/files/temp/concatenated_clip.mp4')) {
+  if (process.env.ENABLE_ZOOM_CHOREOGRAPHER === '1' && process.env.SKIP_ZOOM_CHOREOGRAPHER !== '1' && fs.existsSync('/files/zoom_choreographer.py') && fs.existsSync('/files/temp/concatenated_clip.mp4')) {
     try {
       require('child_process').execSync(
         'python3 /files/zoom_choreographer.py "/files/temp/concatenated_clip.mp4" "/files/temp/zoom_events.json" --context "' + zCtxPath + '"',
@@ -1969,7 +1969,7 @@ const camZoomEnable = climaxEnable;
 // Zone 3 (y = 1000):      Dynamic Spoken Subtitles (clean lower-third above YouTube Shorts bottom UI)
 const isSplitCam = hasCam && !isVertical;
 const subY = 1040;
-const captionY = isSplitCam ? 420 : 145;
+const captionY = isSplitCam ? 135 : 145;
 const capFontSize = hookBanner.fontSize;
 
 let assContent = [
@@ -1980,8 +1980,8 @@ let assContent = [
   '',
   '[V4+ Styles]',
   'Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding',
-  'Style: ViralSubs,Lilita One,' + FONT_SIZE + ',' + MAIN_COLOR + ',&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,20,20,240,1',
-  'Style: ViralCaption,Lilita One,' + capFontSize + ',&HFFFFFF&,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,5,40,40,0,1',
+  'Style: ViralSubs,Lilita One,' + FONT_SIZE + ',' + MAIN_COLOR + ',&H000000FF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,5,2,2,56,56,240,1',
+  'Style: ViralCaption,Lilita One,' + capFontSize + ',&HFFFFFF&,&H000000FF,&H00000000,&H64000000,-1,0,0,0,100,100,0,0,1,6,2,5,48,48,0,1',
   '',
   '[Events]',
   'Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text'
@@ -2166,7 +2166,7 @@ let layoutSegments = (layoutTimeline && Array.isArray(layoutTimeline.segments) &
       mode: String(s.mode || 'SPLIT_PIP'),
       cam_box: Array.isArray(s.cam_box) && s.cam_box.length === 4 ? s.cam_box : null,
       face_cx: Number(s.face_cx) || 0.5,
-      caption_y: String(s.mode) === 'SPLIT_PIP' ? 420 : 175
+      caption_y: String(s.mode) === 'SPLIT_PIP' ? 135 : 145
     })).filter(s => s.end > s.start + 0.05)
   : [];
 
@@ -2178,7 +2178,7 @@ if (layoutSegments.length === 0) {
     mode: fallbackMode,
     cam_box: isSplitCam ? [camX, camY, camW, camH] : null,
     face_cx: 0.5,
-    caption_y: isSplitCam ? 420 : 175
+    caption_y: isSplitCam ? 135 : 145
   }];
 }
 
@@ -2198,7 +2198,7 @@ if (useAssHookCaption) {
     const ls = layoutSegments[lsi];
     const capStart = formatTimeASS(lsi === 0 ? 0 : ls.start);
     const capEnd = formatTimeASS(lsi === layoutSegments.length - 1 ? clipDur : ls.end);
-    assContent += 'Dialogue: 2,' + capStart + ',' + capEnd + ',ViralCaption,,0,0,0,,{' + BS + 'q2' + BS + 'pos(360,' + ls.caption_y + ')}' + hookBanner.text + NL;
+    assContent += 'Dialogue: 2,' + capStart + ',' + capEnd + ',ViralCaption,,0,0,0,,{' + BS + 'pos(360,' + ls.caption_y + ')}' + hookBanner.text + NL;
   }
 }
 

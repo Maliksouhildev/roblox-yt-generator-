@@ -160,6 +160,7 @@ def plan_jumpcuts(
     min_cut_spacing: float = 2.5,
     min_kept_seg: float = 1.20,
     min_final_dur: float | None = None,
+    allow_edge_cuts: bool = True,
 ) -> dict:
     """Compute speech/action active spans & dead-spot cuts respecting motion protection and rhythm."""
     rms_db = rms_info["rms_db"]
@@ -221,6 +222,8 @@ def plan_jumpcuts(
 
     def _extract_unprotected_cuts(span_s: float, span_e: float, is_intro: bool, is_outro: bool) -> list[tuple[float, float, str]]:
         if is_intro:
+            if not allow_edge_cuts:
+                return []
             cut_e = max(0.0, span_e - pre_pad)
             if (span_e - span_s) > 0.35 and cut_e >= 0.25:
                 b0, b1 = 1, max(1, int(math.ceil(cut_e * 2.0)))
@@ -228,6 +231,8 @@ def plan_jumpcuts(
                     return [(0.0, round(cut_e, 3), "dead_intro")]
             return []
         if is_outro:
+            if not allow_edge_cuts:
+                return []
             cut_s = min(duration, span_s + post_pad)
             if (span_e - span_s) > 0.90 and (duration - cut_s) >= 0.65:
                 b0, b1 = max(1, int(math.floor(cut_s * 2.0))), max(1, int(math.ceil(duration * 2.0)))
@@ -425,6 +430,9 @@ def process_jumpcuts(
     dst_mp4: str = "",
     whisper_doc: dict | None = None,
     cam_box: dict | None = None,
+    min_pause_to_cut: float = 1.05,
+    min_final_dur: float | None = None,
+    allow_edge_cuts: bool = True,
 ) -> dict:
     """Analyze mp4, cut verified low-motion dead spots, and write cleanly to dst_mp4 (or replace in-place)."""
     in_place = (not dst_mp4) or (os.path.abspath(src_mp4) == os.path.abspath(dst_mp4))
@@ -442,7 +450,10 @@ def process_jumpcuts(
     rms_info = extract_vocal_band_rms(src_mp4)
     motion_info = extract_2fps_motion(src_mp4, w, h, cam_box=cam_box)
     word_intervals = _extract_word_intervals(whisper_doc, dur)
-    plan = plan_jumpcuts(dur, rms_info, motion_info, word_intervals=word_intervals)
+    plan = plan_jumpcuts(
+        dur, rms_info, motion_info, word_intervals=word_intervals,
+        min_pause_to_cut=min_pause_to_cut, min_final_dur=min_final_dur, allow_edge_cuts=allow_edge_cuts,
+    )
 
     if plan["cuts_applied"] > 0:
         if in_place:
@@ -464,6 +475,9 @@ def main():
     parser.add_argument("--cam", default="/files/temp/cam_config.json")
     parser.add_argument("--whisper", default="")
     parser.add_argument("--out-json", default="/files/temp/jumpcut_plan.json")
+    parser.add_argument("--min-pause", type=float, default=1.05, help="Minimum silent/low-motion pause (sec) to cut")
+    parser.add_argument("--min-final-dur", type=float, default=None, help="Minimum final duration floor (sec)")
+    parser.add_argument("--no-edge-cuts", action="store_true", help="Protect intro/outro from RMS-only edge trimming")
     args = parser.parse_args()
 
     cam_box = None
@@ -481,7 +495,10 @@ def main():
         except Exception:
             pass
 
-    res = process_jumpcuts(args.input_mp4, args.output_mp4, whisper_doc=w_doc, cam_box=cam_box)
+    res = process_jumpcuts(
+        args.input_mp4, args.output_mp4, whisper_doc=w_doc, cam_box=cam_box,
+        min_pause_to_cut=args.min_pause, min_final_dur=args.min_final_dur, allow_edge_cuts=(not args.no_edge_cuts),
+    )
     if args.out_json:
         try:
             os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
