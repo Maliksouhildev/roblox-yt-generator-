@@ -109,6 +109,7 @@
       "name": "Email Queue Empty & Auto-Trigger",
       "type": "n8n-nodes-base.emailSend",
       "typeVersion": 2.1,
+      "disabled": true,
       "position": [
         500,
         -280
